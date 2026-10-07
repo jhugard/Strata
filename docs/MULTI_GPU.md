@@ -202,8 +202,10 @@ The Coder on an RTX 5080 + RTX 3090 (Ryzen 9 9950X3D), 32K context; details in
   moves: with the desktop card last, one card does three quarters of every window, the other sits at a quarter of
   the util and its clock drops to 1.7-2.3 GHz; with it first the two cards split the window and both hold ~2.9 GHz.
   It is not a cache effect - the slower ordering had the *better* caches (92.3-92.9% of decode lookups hit, against
-  89.3-91.2%). Forcing the parked card to its application clock with `nvidia-smi -lgc` moved decode only 36.7 ->
-  38.3 tok/s, so the clock is a symptom of where the work sits, not the thing to fix. `--layer-split auto` cannot
+  89.3-91.2%). It is not the parked clock either: a keep-warm CUDA kernel that held the idle card at P1 / 2985 MHz SM
+  / 40% util for every sample of a run moved decode only 36.7 -> 38.3 tok/s (and back to 36.9 when the kernel
+  stopped), while moving the last stage to that card moved decode 2.4x (mean 56.7 -> 136.9 tok/s). The clock is a
+  symptom of where the work sits, not the thing to fix. `--layer-split auto` cannot
   find this on its own - it searches only where the boundary K sits, and prices a card by SMs x
   `cudaDevAttrClockRate` (a static maximum, identical on an identical pair), so the desktop's share of a card never
   enters it. The order is the config's `gpu` list, and setup now puts the monitor card first for an otherwise-tied
