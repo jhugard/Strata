@@ -328,7 +328,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     logprob_span,
     openai_collect,
 )
-from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, CallIds, ChatTemplate, Event, ToolCallPairingError,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
@@ -6423,7 +6423,7 @@ class Service:
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-            declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+            declared_only=False, deferred=False, call_ids=None) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
         ka = self.keep_awake
         if ka is not None:
@@ -6439,7 +6439,7 @@ class Service:
                 gate.acquire(getattr(cancel, "_strata_key", None), cancel=cancel,
                              deadline=None if self.queue_timeout_s is None else time.monotonic() + self.queue_timeout_s)
                 counted = True
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred, call_ids)
         finally:
             if counted:
                 gate.release(getattr(cancel, "_strata_key", None))
@@ -6465,9 +6465,12 @@ class Service:
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
-             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
+             declared_only=False, deferred=False, call_ids=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
-        `force` (forced_call): the opening of the call the reply must make - see prepare()."""
+        `force` (forced_call): the opening of the call the reply must make - see prepare().  `call_ids` (a
+        serve.frontend.CallIds): the request's id registry, so every call_id this turn issues is distinct
+        and one the conversation has not used before; without it the parser keeps its own (still distinct
+        within the turn)."""
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
         # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
         # apps; the request's own fields win over all of them
@@ -6520,7 +6523,8 @@ class Service:
                 budget = max(1, max_new - reserve)
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
-                                 deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+                                 deferred=deferred or self.undeclared_tool_calls == "call",
+                                 ids=call_ids)   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
         if self.inkling and hasattr(parser, "feed_token"):
             types = getattr(self.tok, "token_types", None)
@@ -6985,7 +6989,8 @@ class Service:
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
-                                                             deferred=deferred or self.undeclared_tool_calls == "call")
+                                                             deferred=deferred or self.undeclared_tool_calls == "call",
+                                                             ids=call_ids)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
@@ -7279,7 +7284,7 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
-                 mcp_names):
+                 mcp_names, call_ids=None):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
     the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
@@ -7295,7 +7300,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
-        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True):
+        for kind, x in svc.run(ids, thinking, tools, max_new, sampling, cancel, declared_only=True, call_ids=call_ids):
             if kind == "done":
                 done = x
                 continue
@@ -7360,8 +7365,11 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             break
         messages.append({"role": "assistant", "content": "".join(text).strip(),
                          **({"reasoning_content": "".join(reasoning).strip()} if reasoning else {}),
-                         "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}} for c in calls]})
-        messages += [{"role": "tool", "content": r} for r in results]
+                         "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}, "_call_id": c.id}
+                                       for c in calls]})
+        # Each result goes back on the call that produced it (zip), with that call's id, so the next round's
+        # prompt shows the model which answer belongs to which call.
+        messages += [{"role": "tool", "content": r, "_call_id": c.id} for c, r in zip(calls, results)]
         if rounds >= max_rounds:
             finalizing = True
             tools = None
@@ -7402,9 +7410,15 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
-def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
+def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None,
+                  call_ids=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
-    an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
+    an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run.
+    `call_ids`: the request's id registry (see Service.run).
+
+    A call's pieces all go to the `tool_calls[].index` its announcement created - `streamed` is keyed by the call's
+    own id, so a delta of one call can never land on another call's slot, and the id in the announcement is the id
+    in the finished message (openai_collect merges the same slots)."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model_for(req)
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
@@ -7439,7 +7453,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     finished = set()                               # ... and the ones whose final tool_call came (#211)
     answered_done = False                          # the run's own end (its "done" event) arrived
     born = getattr(svc.engine, "gen", None)        # the engine process this request is on (read again with every event: a start inside the run is its own)
-    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
+    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
+                   call_ids=call_ids):
         born = getattr(svc.engine, "gen", born)
         if kind == "ping":
             # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
@@ -7469,7 +7484,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                                              "function": {"name": ev.call.name, "arguments": ""}}]})
             elif ev.kind == "tool_args":
                 yield from first()
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
+                at = streamed.get(ev.call.id)
+                if at is None:                 # a piece of a call that was never announced: nothing to attach it to
+                    continue
+                yield chunk({"tool_calls": [{"index": at, "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
             elif ev.kind == "tool_call":
@@ -7561,26 +7579,36 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, deferred=False,
+                      *, call_ids=None):
+    """Anthropic Messages streaming.  `call_ids`: the request's id registry (see Service.run).
+
+    `block_at` maps each call's id to the content block it was announced as, so an `input_json_delta` goes to that
+    block and not to whichever block was opened last - two parallel calls never share a block, and a block never
+    carries another call's input."""
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": len(ids), "output_tokens": 0}}}
     index, open_kind, used_tool = -1, None, False
+    block_at: dict[str, int] = {}                  # tool call id -> its content block index
 
     def close():
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True,
-                           deferred=deferred):
+                           deferred=deferred, call_ids=call_ids):
         if kind == "ping":
             yield None
             continue
         if kind == "event":
             ev: Event = x
             if ev.kind == "tool_args":
-                yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                at = block_at.get(ev.call.id)
+                if at is None:                     # a piece of a call with no block of its own
+                    continue
+                yield "content_block_delta", {"type": "content_block_delta", "index": at,
                                               "delta": {"type": "input_json_delta", "partial_json": ev.text}}
                 continue
             if ev.kind == "tool_call" and ev.call.id in streamed:
@@ -7601,6 +7629,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                          "text": {"type": "text", "text": ""},
                          "tool_use": {"type": "tool_use", "id": ev.call.id if ev.call else "", "name":
                                       ev.call.name if ev.call else "", "input": {}}}[want]
+                if ev.call is not None:
+                    block_at[ev.call.id] = index
                 yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
             if want == "thinking":
                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
@@ -8879,8 +8909,9 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            call_ids = CallIds()                    # every id of this request, minted in one place (serve.frontend)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
-            messages, tools, kw = openai_to_messages(req)
+            messages, tools, kw = openai_to_messages(req, ids=call_ids)
             require_messages(messages)                # an empty conversation is a 400, as OpenAI answers it, not a reply to nothing
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
@@ -8934,8 +8965,9 @@ def make_handler(svc: Service):
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
-                               {t["name"] for t in extra}) if use_mcp else None
-            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force)
+                               {t["name"] for t in extra}, call_ids) if use_mcp else None
+            chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run, force=force,
+                                   call_ids=call_ids)
             if validator is not None:
                 chunks = structured_chunks(chunks, validator)
             chunks = self._capture(chunks, "openai")
@@ -9046,7 +9078,7 @@ def make_handler(svc: Service):
                 yield from asm.start()
                 done = None
                 quiet = time.monotonic()                     # #7132: the last time a byte went out
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force):
+                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force, call_ids=asm.ids):
                     if kind == "ping":
                         quiet = time.monotonic()
                         yield None
@@ -9142,7 +9174,8 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
-            messages = responses_api.input_messages(req)
+            call_ids = CallIds()                             # one registry for the whole request: the ids the client
+            messages = responses_api.input_messages(req, call_ids)   # sent and the ones this turn will mint
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
@@ -9209,7 +9242,8 @@ def make_handler(svc: Service):
                 names = {**found_names, **names}
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
-                                          "reasoning.encrypted_content" in include, validator is not None)
+                                          "reasoning.encrypted_content" in include, validator is not None,
+                                          ids=call_ids)
             # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req, force
 
@@ -9225,7 +9259,8 @@ def make_handler(svc: Service):
         def _anthropic(self, req):
             svc.load()
             req = svc.with_shared(req, "anthropic")
-            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
+            call_ids = CallIds()                             # one registry for this request (see _openai)
+            messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, call_ids)
             self._no_local_images(messages)
             callable_tools, deferred = anthropic_tools(req)     # #4663: the deferred tools are callable, unlisted
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
@@ -9260,7 +9295,7 @@ def make_handler(svc: Service):
                     raise ValueError(e.anthropic_text()) from None
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, callable_tools, max_new, cancel, force=force,
-                                      deferred=deferred)
+                                      deferred=deferred, call_ids=call_ids)
             events = self._capture(events, "anthropic")
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))

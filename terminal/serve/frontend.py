@@ -23,6 +23,7 @@ import re
 import threading
 import uuid
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -710,37 +711,12 @@ def _name_tool_results(messages: list[dict]) -> None:
             m["name"] = named[0]
 
 
-def _order_chat_tool_results(messages: list[dict]) -> None:
-    """The template pairs results by position, so restore call order while IDs are still available.
-
-    Only a complete, unambiguous run of results is reordered. Legacy or incomplete histories keep their
-    received order. IDs are private to this conversion and never reach the template.
-    """
-    _name_tool_results(messages)
-    i = 0
-    while i < len(messages):
-        if messages[i]["role"] != "tool":
-            i += 1
-            continue
-        j = i + 1
-        while j < len(messages) and messages[j]["role"] == "tool":
-            j += 1
-        prev = messages[i - 1] if i else {}
-        calls = [c.get("_call_id") for c in prev.get("tool_calls") or []] if prev.get("role") == "assistant" else []
-        results = [m.get("_call_id") for m in messages[i:j]]
-        if len(calls) == len(results) and all(isinstance(cid, str) and cid for cid in calls + results):
-            if len(set(calls)) == len(calls) and len(set(results)) == len(results) and set(calls) == set(results):
-                rank = {cid: n for n, cid in enumerate(calls)}
-                messages[i:j] = sorted(messages[i:j], key=lambda m: rank[m["_call_id"]])
-        i = j
-    for message in messages:
-        message.pop("_call_id", None)
-        for call in message.get("tool_calls") or []:
-            call.pop("_call_id", None)
-
-
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, ids: CallIds | None = None) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  `ids`: the request's id
+    registry.  A `tool_call_id` the client sent is kept on the call it names and on the tool result that answers
+    it, so pair_tool_results can put each result back on its own call; the ids are then recorded in the registry
+    (and dropped from the messages, which the template never sees) so no id this conversation already used is
+    reissued by the parser."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
@@ -765,8 +741,11 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                                            "arguments": tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name")))},
                               "_call_id": c.get("id")})
             out["tool_calls"] = calls
+        if role == "tool" and m.get("tool_call_id"):
+            out["_call_id"] = m["tool_call_id"]
+            out["_param"] = f"messages[{len(messages)}]"
         messages.append(out)
-    _order_chat_tool_results(messages)
+    pair_tool_results(messages, ids, param="messages", field="tool_call_id")
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
     kwargs = {}
@@ -899,10 +878,13 @@ def _tool_references(content, deferred: dict):
             for p in content]
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True,
+                          ids: CallIds | None = None) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
-    renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
+    renders it without thinking (#278, the config's "anthropic_thinking": "on_request").  `ids`: the request's id
+    registry, as on the OpenAI path - a `tool_use` block's id and the `tool_use_id` of the result that answers it
+    are kept so each result is put back on its own call, and recorded so they are not reissued."""
     declared = _tool_list(req.get("tools"), None)
     # #4663: a `defer_loading` tool stays out of the prompt's tool list until a tool_reference loads it
     deferred = {t["name"]: _anthropic_tool(t) for t in declared if t.get("defer_loading")}
@@ -965,7 +947,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 messages.append({"role": "tool", "content": _parts_of(_check_parts(
                     _tool_references(block.get("content"), deferred),
                     f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
-                                 "_call_id": block.get("tool_use_id")})
+                                 "_call_id": block.get("tool_use_id"),
+                                 "_param": f"messages[{i}].content"})
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -975,7 +958,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 out["tool_calls"] = calls
             messages.append(out)
     # A client may send results in the order its tools finished (Claude Code does for parallel calls)
-    _order_chat_tool_results(messages)
+    pair_tool_results(messages, ids, param="messages", field="tool_use_id")
     tools = [_anthropic_tool(t) for t in declared if t["name"] not in deferred] or None
     kwargs = {}
     # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
@@ -1006,12 +989,120 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
+# ------------------------------------------------------------------------------------------------ tool-call ids
+def new_call_id(prefix: str = "call", digits: int = 24) -> str:
+    """One tool-call / output-item id: opaque, ASCII, and nothing in it comes from the call's name, arguments,
+    position in the turn, or the clock.  The format is the one clients already see (`call_` + 24 hex digits,
+    `fc_`/`ctc_`/`msg_`/`rs_` + 32 for Responses items); only the guarantee over them changes (see CallIds)."""
+    return f"{prefix}_{uuid.uuid4().hex[:digits]}"
+
+
+class CallIds:
+    """Every id of one request, issued by one place.  A server that minted each id on its own could hand out an
+    id a previous turn of the same conversation had already used, and a client that keys its bookkeeping on
+    `call_id` (DeepSeek Harness joins an advertised call, the call it runs and the result it reports on
+    `${call_id}|${id}`) would then pair a late or replayed result with the wrong call.  So a request carries one
+    registry: it is seeded with every id the incoming conversation already names, and `new()` draws until it has
+    one it has not handed out before - within a response, and across the turns of a replayed conversation.
+
+    Nothing is encoded in an id: the tool name, the item type and the output index are not recoverable from it,
+    and two calls to the same tool with the same arguments get different ids because the id is a random draw,
+    not a hash of anything."""
+
+    def __init__(self, known: "Iterable[str] | None" = None):
+        self.used: set[str] = set()
+        self.note(known or ())
+
+    def note(self, value) -> None:
+        """Remember id(s) the client already used, so they are never reissued and never collide with a new one.
+        Takes one id or any iterable of ids; None and "" are ignored."""
+        if value is None:
+            return
+        if isinstance(value, str):
+            if value:
+                self.used.add(value)
+            return
+        for v in value:
+            if v:
+                self.used.add(str(v))
+
+    def new(self, prefix: str = "call", digits: int = 24) -> str:
+        """An id this request has not issued and the conversation did not already use.  The id is recorded here
+        before it is returned, so a second call for the same prefix cannot return the first one."""
+        while True:
+            value = new_call_id(prefix, digits)
+            if value not in self.used:
+                self.used.add(value)
+                return value
+
+
+class ToolCallPairingError(ValueError):
+    """A tool result whose `tool_call_id`/`call_id` names no call of the assistant turn it follows.  `.param` is
+    the request field to point at."""
+
+    def __init__(self, message: str, param: str):
+        super().__init__(message)
+        self.param = param
+
+
+def pair_tool_results(messages: list[dict], ids: "CallIds | None" = None,
+                      param: str = "messages", field: str = "tool_call_id", error=None) -> None:
+    """Put every tool result back on the call its id names, in the order the calls were made, and refuse the ones
+    that name nothing.
+
+    A client that ran its calls in parallel sends the results back in the order they finished, which is not the
+    order of the calls; a server that appends them as they arrive therefore shows the model the second call's
+    answer under the first call.  Each run of tool messages is sorted into the order of the assistant turn's
+    `tool_calls` (a result whose id matches no call of that turn keeps its place, at the end).
+
+    A result naming an id the turn never issued is a mistake in the request, and attaching it to some other call
+    is what makes a session unrestorable: it is reported instead (`error(...)` if given, else
+    ToolCallPairingError).  Only when the turn's calls carry ids - a client that sends ids for neither side is
+    left alone, since there is nothing to pair on."""
+    _name_tool_results(messages)                  # #7051: Inkling's template reads the result's name, while ids are here
+    at = 0
+    while at < len(messages):
+        if messages[at].get("role") != "tool":
+            at += 1
+            continue
+        end = at
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        run = messages[at:end]
+        prev = messages[at - 1] if at else {}
+        order = [c.get("_call_id") for c in (prev.get("tool_calls") or []) if isinstance(c, dict)] \
+            if prev.get("role") == "assistant" else []
+        rank = {cid: k for k, cid in enumerate(order) if cid}
+        if rank:
+            for m in run:
+                cid = m.get("_call_id")
+                if cid and cid not in rank:
+                    raise (error or ToolCallPairingError)(
+                        f"a tool result for {field} {cid!r}, which no tool call of the assistant turn before it "
+                        f"issued", f"{m.get('_param') or f'{param}[{at}]'}.{field}")
+            run.sort(key=lambda m: rank.get(m.get("_call_id"), len(order)))
+            messages[at:end] = run
+        at = end
+    if ids is not None:
+        for m in messages:
+            ids.note(m.get("_call_id"))
+            for c in m.get("tool_calls") or []:
+                if isinstance(c, dict):
+                    ids.note(c.get("_call_id"))
+    for m in messages:
+        m.pop("_call_id", None)
+        m.pop("_param", None)
+        for c in m.get("tool_calls") or []:
+            if isinstance(c, dict):
+                c.pop("_call_id", None)
+
+
 # ------------------------------------------------------------------------------------------------ output parser
 @dataclass
 class ToolCall:
     name: str
     arguments: dict
-    id: str = field(default_factory=lambda: "call_" + uuid.uuid4().hex[:24])
+    id: str = field(default_factory=lambda: new_call_id())
 
 
 @dataclass
@@ -1756,7 +1847,8 @@ def coerce_value(value: str, declared, notes: list | None = None):
     return v
 
 
-def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = None, recover: bool = False) -> ToolCall:
+def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = None,
+                    recover: bool = False, ids: CallIds | None = None) -> ToolCall:
     """`<function=NAME>\\n<parameter=P>\\nVALUE\\n</parameter>...</function>` -> ToolCall. Values are JSON-decoded
     when the tool's schema says the parameter is not a string (or, without a schema, when they parse as JSON
     objects/arrays/numbers/booleans)."""
@@ -1823,7 +1915,8 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
         raise ValueError("malformed tool call: no readable parameter: " + body[:80])
     if recover and unwrap_arguments(args, props):
         args = args["arguments"]
-    return ToolCall(name=name, arguments=args)
+    return ToolCall(name=name, arguments=args,
+                   id=(ids.new() if ids is not None else new_call_id()))
 
 
 def unwrap_arguments(args: dict, props: dict) -> bool:
@@ -1840,11 +1933,13 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 ids: CallIds | None = None):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
         self.schemas = {t.get("name"): t for t in tools or []}
+        self.ids = ids or CallIds()                 # every id this request issues: distinct within it, never one the conversation used
         # #4663: the request defers tools (Anthropic's tool search, see anthropic_tools): the client holds back more tools
         # than it declares, so a call for an undeclared name is a call too - Claude Code runs it, where text ended the turn.
         self.deferred = deferred
@@ -2359,7 +2454,7 @@ class OutputParser:
                 name = self.aliases.get(name, name)
                 if raw_name != raw_name.strip() and name not in self.schemas:
                     return out
-                self.scall = ToolCall(name=name, arguments={})
+                self.scall = ToolCall(name=name, arguments={}, id=self.ids.new())
                 props = ((self.schemas.get(name) or {}).get("parameters") or {}).get("properties") or {}
                 self.sdeclared = {k: declared_type(v) for k, v in props.items()}
                 out.append(Event("tool_start", call=self.scall))
@@ -2644,7 +2739,7 @@ class OutputParser:
                         name = body[:end].strip()[len("<function="):].split(">", 1)[0].strip()
                         name = self.aliases.get(name, name)
                         if self._callable(name):
-                            call = parse_tool_call(body[:end], self.schemas.get(name), self.notes, recover=self.recover)
+                            call = parse_tool_call(body[:end], self.schemas.get(name), self.notes, recover=self.recover, ids=self.ids)
                             call.name = name
                     except ValueError:
                         pass
@@ -3105,7 +3200,7 @@ class OutputParser:
         try:
             if raw_name != raw_name.strip() and name not in self.schemas:
                 raise ValueError("whitespace tool name is not declared")
-            call = parse_tool_call(body, self.schemas.get(name), self.notes, recover=self.recover)
+            call = parse_tool_call(body, self.schemas.get(name), self.notes, recover=self.recover, ids=self.ids)
             call.name = name
         except ValueError:
             if not self.recover:
@@ -3127,9 +3222,10 @@ class JsonOutputParser(OutputParser):
     not the server's tool_call_recovery is on.  Everything else (reasoning, code fences, declared-tool rules) is OutputParser's."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 ids: CallIds | None = None):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, ids=ids)
 
 
 class Hy4OutputParser(OutputParser):
@@ -3138,9 +3234,10 @@ class Hy4OutputParser(OutputParser):
     OutputParser's.  A call is in the declared-tool form once translated, so the recovery that reads a drifted opener is on, as for the JSON form."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 ids: CallIds | None = None):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, ids=ids)
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
 
@@ -3159,9 +3256,10 @@ class Ling32OutputParser(OutputParser):
     rules, recovery) is OutputParser's.  Thinking ON ends the prompt with `<think>`, so the reply starts in the reasoning state (`thinking=True`); OFF starts in the answer."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 ids: CallIds | None = None):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, ids=ids)
         from serve import ling32_dialect
         self._dialect = ling32_dialect.Ling32Dialect()
 
@@ -3181,9 +3279,10 @@ class InklingOutputParser(JsonOutputParser):
     so `reasoning_effort=none`, interleaved thinking, and direct tool calls all parse cleanly."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False,
+                 ids: CallIds | None = None):
         super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, ids=ids)
         from serve import inkling_dialect
         self._dialect = inkling_dialect.InklingDialect()
         self.wrap_up = inkling_dialect.REASONING_WRAP_UP       # what closes the thinking when its budget is spent (#6734)

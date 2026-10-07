@@ -73,8 +73,11 @@ class ToolResultNames(unittest.TestCase):
         self.assertEqual([m["name"] for m in messages if m["role"] == "tool"], ["get_weather", "get_time"])
 
     def test_a_result_that_matches_no_call_or_two_stays_unnamed(self):
-        messages, _, _ = openai_to_messages(self.openai([("a1", "get_weather")], [("zzz", "?")]))
-        self.assertNotIn("name", messages[2])
+        # #211: a result naming an id no call issued is a mistake in the request, refused before the template runs
+        # (the rule the ids registry checks); what stays here is the ambiguous and the legacy shapes.
+        with self.assertRaises(frontend.ToolCallPairingError) as e:
+            openai_to_messages(self.openai([("a1", "get_weather")], [("zzz", "?")]))
+        self.assertEqual(e.exception.param, "messages[2].tool_call_id")
         messages, _, _ = openai_to_messages(self.openai([("dup", "get_weather"), ("dup", "get_time")], [("dup", "?")]))
         self.assertNotIn("name", messages[2])                                # ambiguous: no guess
         req = self.openai([("a1", "get_weather")], [("a1", "ok")])

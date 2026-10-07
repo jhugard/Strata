@@ -688,13 +688,22 @@ class ToolRoundTrip(Server):
         self.assertEqual(code, 200)
         first_prompt = self.tok.decode(self.engine.last_prompt)
         types = [e["type"] for e in events]
-        n_args = types.count("response.function_call_arguments.delta")
-        self.assertGreater(n_args, 0)
+        # the arguments are sent as they are written, then whole when the call closes (#6493): the call part is
+        # the item's opening, the argument pieces in the order they arrived, the closing events, in order
+        first_delta = types.index("response.function_call_arguments.delta")
         call_part = types[types.index("response.output_text.done") + 2:]
+        self.assertEqual(call_part[0], "response.output_item.done")
+        self.assertEqual(call_part[1], "response.output_item.added")
+        deltas = [e["delta"] for e in events[first_delta:]
+                  if e["type"] == "response.function_call_arguments.delta"]
+        self.assertGreater(len(deltas), 0)
         self.assertEqual(call_part, ["response.output_item.done", "response.output_item.added",
-                                     *["response.function_call_arguments.delta"] * n_args,
+                                     *["response.function_call_arguments.delta"] * len(deltas),
                                      "response.function_call_arguments.done", "response.output_item.done",
                                      "response.completed"])
+        self.assertEqual("".join(deltas),
+                         next(e["arguments"] for e in events
+                              if e["type"] == "response.function_call_arguments.done"))
         output = events[-1]["response"]["output"]
         self.assertEqual([o["type"] for o in output], ["reasoning", "message", "function_call"])
         fc = output[2]
@@ -815,6 +824,7 @@ class ToolRoundTrip(Server):
         code, events = self.post({**base, "input": [user], "stream": True})
         self.assertEqual(code, 200)
         first_prompt = self.tok.decode(self.engine.last_prompt)
+        # a tool_search_call sends its arguments whole, with no argument deltas (the client runs the search)
         self.assertNotIn("response.function_call_arguments.delta", [e["type"] for e in events])
         output = events[-1]["response"]["output"]
         call = output[-1]
@@ -1134,9 +1144,9 @@ class CodexCompactionOverHttp(Server):
         self.parser_tools = []
         run = self.svc.run
 
-        def recorded(ids, thinking, tools, *rest):
+        def recorded(ids, thinking, tools, *rest, **kw):
             self.parser_tools.append(tools)
-            return run(ids, thinking, tools, *rest)
+            return run(ids, thinking, tools, *rest, **kw)
         self.svc.run = recorded
 
     def compaction(self, meta, output="before", between=None, **extra):
