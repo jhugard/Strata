@@ -187,6 +187,22 @@ The Coder on an RTX 5080 + RTX 3090 (Ryzen 9 9950X3D), 32K context; details in
 
 **Which cards and in what order:**
 - Put the fastest card first; auto gives it as many layers as its cache allows.
+- **When two cards are otherwise the same, put the one that drives the monitors FIRST.** A split's last card runs
+  its last layers, the output head and the draft layer, and every decode window ends there; the first card is idle
+  for the rest of the window. On a pair of RTX 5070 Ti (Windows 11 under WDDM, engine 0.1.40, the same pack,
+  `--layer-split auto`, nine fixed 1,400-token requests per ordering, 2026-10-07):
+
+  | `gpu` | which card is last | util first / last | SM clocks | decode tok/s | cache hit rate |
+  |---|---|---|---|---|---|
+  | `[0, 1]` | the desktop card | 25-33% / 64-72% | 2.26-2.30 / 2.84-2.89 GHz | 14.1-109.6 (mean 77.8) | 92.3-92.9% |
+  | `[1, 0]` | the idle card | 54-60% / 40-43% | 2.80-2.96 / 2.80-2.96 GHz | 126.6-145.0 | 89.3-91.2% |
+
+  The same requests, the same driver, the same harness. The slower ordering had the *better* caches, so this is not
+  a cache effect: with the desktop card last, one card does two thirds of every window while the other sits at a
+  third of the util and its SM clock drops to 2.3 GHz; with it first, the two cards split the window and both hold
+  ~2.9 GHz. `--layer-split auto` cannot find this on its own - it searches only where the boundary K sits, and
+  prices a card by SMs x `cudaDevAttrClockRate` (a static maximum), so the desktop's share of a card never enters
+  it. The order is the config's `gpu` list, and setup now puts the monitor card first for an otherwise-tied pair.
 - Leave out a much slower card when two already hold the model. An RTX 2080 Ti as a third card made the 5080 +
   3090 pair slower (68 / 90 tok/s decode): every extra card costs its own round per window.
 - More cards pay off when the model's routed experts do not fit the faster ones.

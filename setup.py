@@ -642,17 +642,31 @@ def _cpuid_avx2() -> bool:
 
 
 def gpus():
-    """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use)."""
-    s = out(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version",
-             "--format=csv,noheader,nounits"])
+    """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use).
+    "display": True when the card drives a monitor (nvidia-smi's display_active), None when it did not say."""
+    cols = "index,name,memory.total,compute_cap,driver_version,display_active"
+    s = out(["nvidia-smi", f"--query-gpu={cols}", "--format=csv,noheader,nounits"])
+    found = _parse_gpus(s)
+    if not found:
+        # An nvidia-smi without display_active: query the columns that have always been there, so a card list is
+        # still read (the display tie-break in gpu_rank is then simply not applied).
+        found = _parse_gpus(out(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version",
+                                 "--format=csv,noheader,nounits"]))
+    return found
+
+
+def _parse_gpus(s: str) -> list:
     found = []
     for line in s.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
         try:
-            idx, name, mem, cc, drv = [x.strip() for x in line.split(",")]
-            found.append({"index": int(idx), "name": name, "vram_gb": float(mem) / 1024.0, "arch": cc.replace(".", ""),
-                          "driver": drv})
+            idx, name, mem, cc, drv = parts[:5]
+            g = {"index": int(idx), "name": name, "vram_gb": float(mem) / 1024.0, "arch": cc.replace(".", ""),
+                 "driver": drv}
         except ValueError:
             continue
+        g["display"] = parts[5].lower() == "enabled" if len(parts) > 5 else None
+        found.append(g)
     return found
 
 
@@ -761,9 +775,20 @@ def gpu_problem(g, together=False):
 
 
 def gpu_rank(g):
-    """The order cards share a model in: the newest generation first (it gets the first layers and most of the
-    work), then the most VRAM."""
-    return (-int(g["arch"]), -round(g["vram_gb"]), g["index"])
+    """The order cards share a model in: the newest generation first, then the most VRAM, and - when two cards are
+    otherwise the same, which is a pair of identical cards - the one that drives the monitors FIRST.
+
+    WHY THE MONITOR CARD IS NOT LAST.  A split's last card runs the last layers, the output head and the draft
+    layer, and every decode window ends there (docs/MULTI_GPU.md).  On a pair of RTX 5070 Ti, Windows 11 under
+    WDDM, engine 0.1.40, the same pack and the same `--layer-split auto` (2026-10-07): with the desktop card last
+    it ran 64-72% of the window while the other card ran 25-33% (evenness 0.35-0.50), the idle card's SM clock sat
+    at 2.26-2.30 GHz against 2.84-2.89 GHz, and decode was 14.1-109.6 tok/s over nine fixed 1,400-token requests
+    (mean 77.8; the engine's own log for that boot: 80.0-85.2).  With the desktop card first, 54-60% against
+    40-43% (evenness 0.71-0.79), both cards at 2.80-2.96 GHz, and decode was 126.6-145.0 tok/s over the same
+    requests (the engine's log: 133.3-150.1).  Not a cache effect - the slower ordering had the better caches
+    (92.3-92.9% of decode lookups hit, against 89.3-91.2%).  `auto` searches only where the boundary K sits and
+    prices cards by SMs x `cudaDevAttrClockRate`, so it cannot see the desktop; the order is this list's."""
+    return (-int(g["arch"]), -round(g["vram_gb"]), 0 if g.get("display") else 1, g["index"])
 
 
 def gpu_name(g) -> str:
