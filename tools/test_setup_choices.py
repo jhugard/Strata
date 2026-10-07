@@ -424,11 +424,12 @@ class SplitCardOrder(unittest.TestCase):
     layers, the output head and the draft layer, where every decode window ends - is the one nothing else is using.
 
     Measured on a pair of RTX 5070 Ti, Windows 11 under WDDM, engine 0.1.40, the same pack and the same
-    `--layer-split auto` (bench note 2026-10-07, nine fixed 1,400-token requests per ordering):
-      desktop card LAST:  util 25-33% / 64-72% (evenness 0.35-0.50), idle card's SM clock 2.26-2.30 GHz against
-                          2.84-2.89 GHz, decode 14.1-109.6 tok/s (mean 77.8; the engine's log 80.0-85.2)
+    `--layer-split auto` (three runs of fixed 1,400-token requests through the server, 2026-10-07):
+      desktop card LAST:  util 22-25% / 74-78% (evenness 0.28-0.33), idle card's SM clock 1.69-2.18 GHz against
+                          2.85-2.90 GHz, decode 52.3-61.3 tok/s over ten requests (mean 56.7); a second run of five
+                          requests was 14.1-109.6 (mean 77.8) at 25-33% / 64-72% and 2.26-2.68 GHz
       desktop card FIRST: util 54-60% / 40-43% (evenness 0.71-0.79), both cards 2.80-2.96 GHz,
-                          decode 126.6-145.0 tok/s (the engine's log 133.3-150.1)
+                          decode 126.6-145.0 tok/s over seven requests
     Not a cache effect: the slower ordering had the better caches (92.3-92.9% of decode lookups hit, 89.3-91.2%)."""
 
     SAME = [{"index": 0, "name": "RTX 5070 Ti", "vram_gb": 16.0, "arch": "120", "driver": "581.08", "display": False},

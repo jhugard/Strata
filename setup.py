@@ -780,14 +780,15 @@ def gpu_rank(g):
 
     WHY THE MONITOR CARD IS NOT LAST.  A split's last card runs the last layers, the output head and the draft
     layer, and every decode window ends there (docs/MULTI_GPU.md).  On a pair of RTX 5070 Ti, Windows 11 under
-    WDDM, engine 0.1.40, the same pack and the same `--layer-split auto` (2026-10-07): with the desktop card last
-    it ran 64-72% of the window while the other card ran 25-33% (evenness 0.35-0.50), the idle card's SM clock sat
-    at 2.26-2.30 GHz against 2.84-2.89 GHz, and decode was 14.1-109.6 tok/s over nine fixed 1,400-token requests
-    (mean 77.8; the engine's own log for that boot: 80.0-85.2).  With the desktop card first, 54-60% against
-    40-43% (evenness 0.71-0.79), both cards at 2.80-2.96 GHz, and decode was 126.6-145.0 tok/s over the same
-    requests (the engine's log: 133.3-150.1).  Not a cache effect - the slower ordering had the better caches
-    (92.3-92.9% of decode lookups hit, against 89.3-91.2%).  `auto` searches only where the boundary K sits and
-    prices cards by SMs x `cudaDevAttrClockRate`, so it cannot see the desktop; the order is this list's."""
+    WDDM, engine 0.1.40, the same pack and the same `--layer-split auto` (three runs of fixed 1,400-token requests
+    through the server, 2026-10-07): with the desktop card last it ran 74-78% of the window while the other card ran
+    22-25% (evenness 0.28-0.33), the idle card's SM clock sat at 1.69-2.18 GHz against 2.85-2.90 GHz, and decode was
+    52.3-61.3 tok/s over ten requests (mean 56.7).  A second run of the same ordering, five requests, was
+    14.1-109.6 (mean 77.8) at 25-33% / 64-72% and 2.26-2.68 GHz.  With the desktop card first, 54-60% against
+    40-43% (evenness 0.71-0.79), both cards at 2.80-2.96 GHz, and decode was 126.6-145.0 tok/s over seven of the
+    same requests.  Not a cache effect - the slower ordering had the better caches (92.3-92.9% of decode lookups
+    hit, against 89.3-91.2%).  `auto` searches only where the boundary K sits and prices cards by SMs x
+    `cudaDevAttrClockRate`, so it cannot see the desktop; the order is this list's."""
     return (-int(g["arch"]), -round(g["vram_gb"]), 0 if g.get("display") else 1, g["index"])
 
 

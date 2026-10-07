@@ -190,19 +190,24 @@ The Coder on an RTX 5080 + RTX 3090 (Ryzen 9 9950X3D), 32K context; details in
 - **When two cards are otherwise the same, put the one that drives the monitors FIRST.** A split's last card runs
   its last layers, the output head and the draft layer, and every decode window ends there; the first card is idle
   for the rest of the window. On a pair of RTX 5070 Ti (Windows 11 under WDDM, engine 0.1.40, the same pack,
-  `--layer-split auto`, nine fixed 1,400-token requests per ordering, 2026-10-07):
+  `--layer-split auto`), fixed 1,400-token requests through the server while both cards are sampled at 5 Hz:
 
-  | `gpu` | which card is last | util first / last | SM clocks | decode tok/s | cache hit rate |
-  |---|---|---|---|---|---|
-  | `[0, 1]` | the desktop card | 25-33% / 64-72% | 2.26-2.30 / 2.84-2.89 GHz | 14.1-109.6 (mean 77.8) | 92.3-92.9% |
-  | `[1, 0]` | the idle card | 54-60% / 40-43% | 2.80-2.96 / 2.80-2.96 GHz | 126.6-145.0 | 89.3-91.2% |
+  | `gpu` | which card is last | requests | util idle / desktop card | evenness | SM clocks idle / desktop | decode tok/s |
+  |---|---|---|---|---|---|---|
+  | `[0, 1]` | the desktop card | 10 | 22-25% / 74-78% | 0.28-0.33 | 1.69-2.18 / 2.85-2.90 GHz | 52.3-61.3 (mean 56.7) |
+  | `[0, 1]` | the desktop card | 5 | 25-33% / 64-72% | 0.35-0.50 | 2.26-2.68 / 2.84-2.89 GHz | 14.1-109.6 (mean 77.8) |
+  | `[1, 0]` | the idle card | 7 | 54-60% / 40-43% | 0.71-0.79 | 2.80-2.96 / 2.83-2.89 GHz | 126.6-145.0 |
 
-  The same requests, the same driver, the same harness. The slower ordering had the *better* caches, so this is not
-  a cache effect: with the desktop card last, one card does two thirds of every window while the other sits at a
-  third of the util and its SM clock drops to 2.3 GHz; with it first, the two cards split the window and both hold
-  ~2.9 GHz. `--layer-split auto` cannot find this on its own - it searches only where the boundary K sits, and
-  prices a card by SMs x `cudaDevAttrClockRate` (a static maximum), so the desktop's share of a card never enters
-  it. The order is the config's `gpu` list, and setup now puts the monitor card first for an otherwise-tied pair.
+  The same requests, the same driver, the same harness, three runs on 2026-10-07. The idle card's SM clock is what
+  moves: with the desktop card last, one card does three quarters of every window, the other sits at a quarter of
+  the util and its clock drops to 1.7-2.3 GHz; with it first the two cards split the window and both hold ~2.9 GHz.
+  It is not a cache effect - the slower ordering had the *better* caches (92.3-92.9% of decode lookups hit, against
+  89.3-91.2%). Forcing the parked card to its application clock with `nvidia-smi -lgc` moved decode only 36.7 ->
+  38.3 tok/s, so the clock is a symptom of where the work sits, not the thing to fix. `--layer-split auto` cannot
+  find this on its own - it searches only where the boundary K sits, and prices a card by SMs x
+  `cudaDevAttrClockRate` (a static maximum, identical on an identical pair), so the desktop's share of a card never
+  enters it. The order is the config's `gpu` list, and setup now puts the monitor card first for an otherwise-tied
+  pair.
 - **The decay a split can cause is progressive, and it is not the context.** Every request of 150 output tokens or
   more in the same PC's server log (1,436 requests, 2026-10-07), grouped by boot. The ordering comes from the split
   line the engine prints - `layer split auto: CUDA0 70 SMs at 2.57 GHz` is `[0, 1]`, `at 2.50 GHz` is `[1, 0]`. `r`
