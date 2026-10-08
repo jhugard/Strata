@@ -130,6 +130,17 @@ strata serve: layer split: layers 0-18 (CUDA0), 19-47 (CUDA1), one hand-off per 
 a prompt chunk waits on it. Cards within 5% keep your order, and so does a manual split. `"gpu_order": "as_given"` keeps your
 order under `auto` as well. The log line `layer split: card order ...` says when the order changed.
 
+
+**Otherwise-tied cards: the monitor card goes first.** When two cards are the same generation and the same VRAM, the one
+that drives the monitors goes FIRST in the `"gpu"` list. A split's last card runs its last layers, the output head and the
+draft layer, and every decode window ends there; with the desktop card last it ran 74-78% of the window while the other
+card ran 22-25% (a pair of RTX 5070 Ti, Windows 11 under WDDM, engine 0.1.40, `--layer-split auto`, fixed 1,400-token
+requests): decode 52.3-61.3 tok/s (mean 56.7) with the desktop card last against 126.6-145.0 with it first. Not a cache
+effect (the slower ordering had the better caches, 92.3-92.9% of decode lookups hitting) and not the parked clock (a
+keep-warm kernel that held the idle card at P1 moved decode only 36.7 -> 38.3 tok/s). `--layer-split auto` cannot see the
+desktop - it prices cards by SMs x `cudaDevAttrClockRate`, identical on an identical pair - so setup breaks an
+otherwise-tied pair by `nvidia-smi`'s `display_active` and puts the monitor card first (gpu_rank, terminal/setup.py).
+
 **Unequal cards under `auto`.** The search asks for at least 3 layers per card and, on two cards, first for a placement in which
 each card owns at least its share of the layers by its room for experts. The log line says which rule chose the split. Prefill
 that stays flat from 4K to 16K tokens is the sign of an idle card. On an unequal pair, sweep `"layer_split"` once, because a

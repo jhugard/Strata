@@ -95,7 +95,8 @@ def pick_main(cs: list[dict]) -> tuple[dict | None, str]:
     main = sorted(group, key=lambda c: (-round(_mem(c)), _idx(c)))[0]
     why = "faster" if len(group) == 1 else "same"
     if len(group) > 1 and len({(str(c.get("name")), rnd_(_mem(c))) for c in group}) == 1:
-        main = max(group, key=_idx)       # identical cards: the HIGHEST number is Main, so the engine order stays [0, 1] as it always was
+        shown = [c for c in group if c.get("display") is True]
+        main = min(group, key=_idx) if len(shown) == 1 else max(group, key=_idx)       # identical cards: when exactly one drives the monitors, the OTHER card is Main - order() puts Main last, so the monitor card goes FIRST in the engine order (docs/MULTI_GPU.md); without a display answer the HIGHEST number is Main, so the engine order stays [0, 1]
     if top <= 0 and len({round(_mem(c)) for c in pool}) > 1:
         why = "memory"              # speeds unknown: the card with the most memory
     bigger = [c for c in pool if round(_mem(c)) > round(_mem(main)) and (top <= 0 or _speed(c) >= MEMORY_GUARD_SPEED * top)]
