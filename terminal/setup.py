@@ -1973,15 +1973,20 @@ def _cpuid_avx2() -> bool:
 
 def gpus():
     """Every NVIDIA GPU, numbered as nvidia-smi numbers them (by PCI bus, the order the engine is told to use).
-    Queries memory.free alongside memory.total (#6662) while tolerating 5-column test stubs."""
-    s = out(["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap,driver_version,memory.free",
-             "--format=csv,noheader,nounits"])
+    Collect free VRAM (#6662) and display activity together when the driver supports it."""
+    cols = "index,name,memory.total,compute_cap,driver_version,memory.free"
+    fmt = "--format=csv,noheader,nounits"
+    found = _parse_gpus(out(["nvidia-smi", f"--query-gpu={cols},display_active,memory.used", fmt]))
+    return found or _parse_gpus(out(["nvidia-smi", f"--query-gpu={cols}", fmt]))
+
+
+def _parse_gpus(s: str) -> list:
     found = []
     for line in s.strip().splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 5:
+            continue
         try:
-            parts = [x.strip() for x in line.split(",")]
-            if len(parts) < 5:
-                continue
             idx, name, mem, cc, drv = parts[:5]
             free_gb_val = None
             if len(parts) >= 6:
@@ -2000,14 +2005,15 @@ def gpus():
                 shared = max(0.0, ram_gb() - UMA_OS_LEFT_GB)
                 entry = {"index": int(idx), "name": name, "vram_gb": shared, "arch": cc.replace(".", ""),
                          "driver": drv, "uma": True, "dedicated_gb": 0.0, "shared_gb": shared}
-                if free_gb_val is not None:
-                    entry["free_gb"] = free_gb_val
-                found.append(entry)
-                continue
-            entry = {"index": int(idx), "name": name, "vram_gb": mem_gb, "arch": cc.replace(".", ""),
-                     "driver": drv}
+            else:
+                entry = {"index": int(idx), "name": name, "vram_gb": mem_gb, "arch": cc.replace(".", ""),
+                         "driver": drv}
             if free_gb_val is not None:
                 entry["free_gb"] = free_gb_val
+            display = parts[6].lower() if len(parts) >= 7 else ""
+            entry["display"] = display == "enabled" if display in ("enabled", "disabled") else None
+            if len(parts) >= 8 and parts[7].isdigit():
+                entry["used_mib"] = int(parts[7])
             found.append(entry)
         except ValueError:
             continue
@@ -2029,14 +2035,14 @@ def effective_vram_gb(g) -> float:
 def gpu_drives_display(g) -> bool:
     """#779: True when nvidia-smi says this card has a display attached (display_active Enabled, or >400 MiB used
     on Windows #4641): its desktop needs VRAM too, and a full expert cache beside it has crashed laptops."""
-    text = out(["nvidia-smi", "-i", str(g.get("index", 0)), "--query-gpu=display_active,memory.used",
-                "--format=csv,noheader,nounits"])
-    parts = [x.strip() for x in text.strip().split(",")]
-    if parts and parts[0].lower() == "enabled":
-        return True
-    if os.name == "nt" and len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) > 400:
-        return True
-    return False
+    display, used = g.get("display"), g.get("used_mib")
+    if display is not True and (display is None or (os.name == "nt" and used is None)):
+        text = out(["nvidia-smi", "-i", str(g.get("index", 0)), "--query-gpu=display_active,memory.used",
+                   "--format=csv,noheader,nounits"])
+        parts = [x.strip() for x in text.strip().split(",")]
+        display = parts[0].lower() == "enabled"
+        used = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+    return bool(display or (os.name == "nt" and used is not None and used > 400))
 
 
 def gpu_compute_mode(index: int) -> str:
@@ -2264,9 +2270,21 @@ def gpu_problem(g, together=False):
 
 
 def gpu_rank(g):
-    """The order cards share a model in: the newest generation first (it gets the first layers and most of the
-    work), then the most VRAM."""
-    return (-int(g["arch"]), -round(g["vram_gb"]), g["index"])
+    """The order cards share a model in: the newest generation first, then the most VRAM, and - when two cards are
+    otherwise the same, which is a pair of identical cards - the one that drives the monitors FIRST.
+
+    WHY THE MONITOR CARD IS NOT LAST.  A split's last card runs the last layers, the output head and the draft
+    layer, and every decode window ends there (docs/MULTI_GPU.md).  On a pair of RTX 5070 Ti, Windows 11 under
+    WDDM, engine 0.1.40, the same pack and the same `--layer-split auto` (three runs of fixed 1,400-token requests
+    through the server, 2026-10-07): with the desktop card last it ran 74-78% of the window while the other card ran
+    22-25% (evenness 0.28-0.33), the idle card's SM clock sat at 1.69-2.18 GHz against 2.85-2.90 GHz, and decode was
+    52.3-61.3 tok/s over ten requests (mean 56.7).  A second run of the same ordering, five requests, was
+    14.1-109.6 (mean 77.8) at 25-33% / 64-72% and 2.26-2.68 GHz.  With the desktop card first, 54-60% against
+    40-43% (evenness 0.71-0.79), both cards at 2.80-2.96 GHz, and decode was 126.6-145.0 tok/s over seven of the
+    same requests.  Not a cache effect - the slower ordering had the better caches (92.3-92.9% of decode lookups
+    hit, against 89.3-91.2%).  `auto` searches only where the boundary K sits and prices cards by SMs x
+    `cudaDevAttrClockRate`, so it cannot see the desktop; the order is this list's."""
+    return (-int(g["arch"]), -round(g["vram_gb"]), 0 if g.get("display") else 1, g["index"])
 
 
 def gpu_name(g) -> str:
