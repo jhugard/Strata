@@ -220,6 +220,16 @@ Passed since the first draft of this record, on this branch:
   entries.  The check was wrong for that file, and is gone.  `Q4Mtp::load()`'s
   own bound (`q4_mtp.cu`, the directory-size test) is satisfied by the real
   file: `256 <= 512` and `256 <= 256`.
+ - **The guard was moved ahead of the Section 4 staging buffer.**  It sat after
+  `q4_mtp.cu` staged the whole of Section 4 into a host vector sized from the
+  file's *declared* length — safe, because the staging itself is bounds-checked
+  against the file, but a hostile file still got a host allocation out of us
+  before being refused.  The count check is now the first thing that happens in
+  the experts block.  Rebuilt: `q4_mtp.cu.obj` clean, `strata-q4-lite.exe`
+  links, `--info` on the real Compact pack still exits 0, SHA-256
+  `A95453A7C1DC92418CFAFE8D2603E9263BD4A0E98306E77C430070254CABCC26`
+  (superseding `FFE06544C6B026D075F95C2C95C6900923EA5DFAF7982C5D29A48092392451B7`).
+  Behaviour is unchanged for a good file; no model was loaded.
 - **Findings 2 and 3 re-run on this branch - PASSED.**  Both guard suites were
   rebuilt and run here with MSVC 14.51 (`cl /W4 /utf-8 /std:c++17`), which is
   what the earlier result was owed:
