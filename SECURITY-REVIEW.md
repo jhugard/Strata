@@ -24,14 +24,37 @@ branch.
 
 | # | Severity | File | Lines | Vulnerability | Confidence | Fixed on this branch |
 |---|----------|------|-------|---------------|------------|----------------------|
-| 1 | 🟡 MEDIUM | `engine/src/q4lite/q4_mtp.cu`, `engine/src/q4lite/q4_main.cpp` | 237-252, 449-451 | The q4_lite MTP sidecar's expert loop is bounded by a fourth integer.  The loop runs `text_config.num_experts` times; the directory it indexes is the Section 3 entry count; `validate_directory` compares that directory against `num_experts_per_layer` in the manifest.  Nothing ties the loop bound to the directory, and `Q4File::expert()` does not check its index.  A file whose three fields disagree gets an out-of-range read. | 7/10 — read end to end and the fix compiles; no crafted file was ever loaded | Yes — `015ffd953` |
+| 1 | 🟡 MEDIUM | `engine/src/q4lite/q4_mtp.cu` | 241-248 | The q4_lite MTP sidecar's expert loop is bounded by a fourth integer.  The loop runs `text_config.num_experts` times (for a sidecar, the manifest's top-level `num_experts`, falling back to the compiled default 256); the directory it indexes is the Section 3 entry count; `Q4File::expert()` does not check its index.  Nothing tied the loop bound to the directory, so a file whose two numbers disagree got an out-of-range read whose `body_offset`, `dn_offset` and codec ids then fed a `memcpy` source, a length and a device slab table. | 8/10 — read end to end; the real 35B sidecar's numbers (loop 256, directory 512, 256 to a layer) were read out of the file, so the three fields are confirmed independent | Yes — `015ffd953`, corrected on this branch |
 | 2 | ⚪ LOW | `terminal/tools/download_source.py`, `terminal/tools/quantscope.py` | 80-127, 35-36 | `www.modelscope.cn` is a new host Strata talks to, and with the default `--source auto` it is contacted *before* any hash is checked: `measure()` opens four range requests against it to time it against Hugging Face.  A file from either host is still checked against the same pinned SHA-256, so nothing can arrive unchecked; what the probe leaks is that this computer asked, and how fast it answered. | 9/10 — read the code path end to end | No — by design; `--source huggingface` turns it off |
 | 3 | ⚪ LOW | `terminal/strata_control/updater.py` | 2074-2110 | `expire_fallback_pin()` runs on every start.  When Strata rolled itself back to an older engine because a newer one failed, and something else later installs a newer engine, Strata adopts the newer engine again and marks it "unproven" — its next real start is its test.  A pin *you* made is left alone, and an engine that already failed is left alone, so it cannot loop.  The effect is that a failing engine can be retried by a path that was not the update. | 8/10 — read the state machine; not exercised | No — by design |
 
 Finding 1 is the one worth the patch.  The guard bounds the loop against both
-the directory length and `n_experts_per_layer` before it asks for an expert, and
-the `--mtp` load path now calls `validate_directory` the way every other q4_lite
-reader does.  The SYCL port is *not* in the finding: `engine/src/q4lite/sycl/port/q4_mtp.cu:190-191`
+the directory length and `n_experts_per_layer` before it asks for an expert.
+
+It does *not* call `validate_directory` on the sidecar, and must not.  The
+first version of the fix (`015ffd953`) did, and running the rebuilt engine's
+own `--info` pass over the official, hash-pinned `Qwen4-35B-A3B-MTP.strata`
+showed that call refuses it: `dn_offset 573440 != 574464`.  Reading why, that
+is the check being used on the wrong kind of file.  `validate_directory`
+(`engine/src/q4lite/q4_file.cpp:87-120`) recomputes every expert's `dn_offset`
+from the manifest's own `I_moe` and `D` and requires Section 4 to be *exactly*
+the sum of those slabs — a description of a full MoE model.  A sidecar is a
+small draft model with its own dimensions and its own slab plan (the loader
+repacks it from `[W_gu][pad to 256][W_dn]`, no `S_xd` prefix), so the main
+model's arithmetic cannot describe it.  Read out of the file by hand, the
+sidecar's directory is internally consistent: 256 `num_experts`, a 512-entry
+Section 3, entries at `body_offset` 0 / 999424 / 1998848 / 2998272 with
+`body_bytes` 999424 and `dn_offset` 573440 — which is `2*I_moe*2` for *its*
+`I_moe`, and four such slabs fill Section 4's 268435456 bytes exactly.  So
+`015ffd953` as first written was a live regression: `--mtp` would have refused
+the one pack we are about to run.  Reverted on this branch in the same commit
+as this note; the load-time bound is the check that fits this format, and it
+passes the real file (`256 <= 512`, `256 <= 256`).
+
+`validate_directory` is still the right check for the *main* pack, and it now
+has a pass on one: `--info` over `Qwen4-35B-A3B-Compact.strata` reports
+`expert directory: ok` (10240 entries, 894 trunk tensors, tier compact,
+format strata_v1.2).  The SYCL port is *not* in the finding: `engine/src/q4lite/sycl/port/q4_mtp.cu:190-191`
 checks `dir.size() != 256` before it indexes `dir`, and its `--mtp` site
 (`sycl/port/q4_main.cpp:242`) is a self-check reader, not `Q4Mtp::load`.  That
 was an inference in the first pass and it did not survive being read.
@@ -109,10 +132,14 @@ Say plainly, so nobody reads more into the clean list than it holds:
   surface.  It is a large codebase; its tool-permission logic was not
   exhaustively enumerated.
 - The **release scripts** (`packaging/`) were read for signature handling only.
-- **Nothing was executed.**  No build, no model load, no fuzzing, no crafted
-  file.  Every row above is a reading conclusion; the confidence column is how
-  sure the reading is, not a proof.  Finding 1 in particular is marked
-  unconfirmed static analysis for exactly that reason.
+- **Little was executed.**  The audit itself is a reading exercise: no fuzzing,
+  no hand-crafted file, no attempt to exploit anything.  What has since been
+  run on this branch is listed under Validation — the CUDA engine build, the
+  Terminal suite, the read-only `--info` pass over both official packs, and the
+  serve-line flag probe.  That is enough to prove findings 2 and 3, and it is
+  what caught finding 1's own over-reach; it is not enough to call the ingest
+  path proven.  Every row above is still a reading conclusion, and the confidence
+  column is how sure the reading is, not a proof.
 
 ## Our own two Qwen4 commits were dropped, on purpose
 
@@ -171,9 +198,26 @@ Passed since the first draft of this record, on this branch:
   targets, no errors, `strata-q4-lite.exe` links and `--version` answers
   `strata-q4-lite 0.1.75.0` with exit 0.  The guard's own unit,
   `q4lite_gpu.dir/q4_mtp.cu.obj`, is one of the 68 and built clean, so the
-  guard reaches the binary.  SHA-256
-  `1CB382E81AFBC59DA0485DC313B3D9B4796C33424E9DC63244F89609656A8A3E`.
+  guard reaches the binary.  Rebuilt once more after finding 1's over-reach was
+  removed: 68/68 targets again, `--version` still `0.1.75.0`, SHA-256
+  `FFE06544C6B026D075F95C2C95C6900923EA5DFAF7982C5D29A48092392451B7`
+  (superseding `1CB382E81AFBC59DA0485DC313B3D9B4796C33424E9DC63244F89609656A8A3E`).
   Nothing was *loaded* — no model, no sidecar, no inference.
+- **The main pack's directory validates.**  `strata-q4-lite --info
+  --model Qwen4-35B-A3B-Compact.strata`, which returns before any CUDA context
+  and so is safe to run beside a busy card, prints `expert directory: ok`, tier
+  `compact`, geometry `q4_lite`, 10240 directory entries, Section 4 of
+  8587313152 bytes.  That exercises `validate_directory` on a real 20 GB pack
+  with exit 0 — so the check is not merely compile-clean, it passes the file we
+  intend to run.
+- **The sidecar path was exercised too, and that is how the over-reach was
+  found.**  The same `--info` run against `Qwen4-35B-A3B-MTP.strata` failed
+  with `expert directory: BAD: expert (layer 0, id 0): dn_offset 573440 !=
+  574464` on the build made from `015ffd953`.  The MTP file itself is not
+  damaged: parsing its Section 3 by hand gives 512 internally consistent
+  entries.  The check was wrong for that file, and is gone.  `Q4Mtp::load()`'s
+  own bound (`q4_mtp.cu`, the directory-size test) is satisfied by the real
+  file: `256 <= 512` and `256 <= 256`.
 - **Findings 2 and 3 re-run on this branch - PASSED.**  Both guard suites were
   rebuilt and run here with MSVC 14.51 (`cl /W4 /utf-8 /std:c++17`), which is
   what the earlier result was owed:
@@ -200,11 +244,13 @@ Passed since the first draft of this record, on this branch:
 
 Not run — the remaining honest gaps:
 
-- **The MTP directory guard has never been executed against a crafted file.**
-  It compiles, which is the strongest claim this record can make for it.  A
-  file whose `text_config.num_experts`, Section 3 directory length and
-  `num_experts_per_layer` disagree is still the test, and it has not been
-  built.  Unlike findings 2 and 3, this guard has no unit test of its own.
+- **The MTP guard has never been executed against a crafted file.**  It has now
+  been executed against both real official packs (see the two `--info` bullets
+  above), which is how its trunk-only misuse was caught, and it passes the
+  real sidecar's numbers.  A file whose `text_config.num_experts`, Section 3
+  directory length and `num_experts_per_layer` disagree is still the test, and
+  it has not been built.  Unlike findings 2 and 3, this guard has no unit test
+  of its own.
 - The HIP / SYCL / Metal target builds, the full CTest suite, model load,
   server start and inference.
 - The `terminal/tests/terminal` Python suites, with a number attached rather
