@@ -266,6 +266,38 @@ int main(int argc, char** argv) {
               "another architecture is refused by name, by the reader and the guard");
     }
     {
+        // Qwen4-35B-A3B's file declares block_count 41 with one MTP block (blk.40, which carries only
+        // `nextn.*` tensors): the trunk is 40, and compress_ratios lists all 41 blocks.
+        const fixture::Kv bc = fixture::u32(p + "block_count", 41);
+        const fixture::Kv mtp = fixture::u32(p + "nextn_predict_layers", 1);
+        const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", ratios(41, 4, 4));
+        std::vector<fixture::Kv> kv = full_keys();
+        for (const fixture::Kv* k : {&bc, &mtp, &cr}) kv = with(kv, k->key, k);
+        const Result r = run(d.path, kv);
+        check(r.read_err.empty() && r.g.n_layers == 40 && r.g.n_mtp_layers == 1 && r.g.n_qsa_layers() == 10,
+              "block_count 41 with one MTP block reads as a 40-layer trunk: " + r.read_err);
+        check(r.unsupported == "qwen4exp.block_count = 40, the kernels are compiled for 48",
+              "  and the trunk, not block_count, is what the pins compare: " + r.unsupported);
+        // a 40-entry list (the trunk only) is not what the file carries
+        const fixture::Kv short_cr = fixture::u32s(p + "attention.compress_ratios", ratios(40, 4, 4));
+        check(has(run(d.path, with(with(with(full_keys(), bc.key, &bc), mtp.key, &mtp), short_cr.key, &short_cr)).read_err,
+                    "one entry for each of the 41"),
+              "compress_ratios of trunk length is refused when the file carries an MTP block");
+        // the MTP block's own ratio must not be checked against the trunk's layer pattern
+        std::vector<uint64_t> mtp_zero = ratios(41, 4, 4);
+        mtp_zero[40] = 0;
+        const fixture::Kv mz = fixture::u32s(p + "attention.compress_ratios", mtp_zero);
+        check(run(d.path, with(with(with(full_keys(), bc.key, &bc), mtp.key, &mtp), mz.key, &mz)).read_err.empty(),
+              "a zero ratio on the MTP block is not checked against the trunk's layer pattern");
+        const fixture::Kv too_many = fixture::u32(p + "nextn_predict_layers", 41);
+        check(has(run(d.path, with(with(full_keys(), bc.key, &bc), too_many.key, &too_many)).read_err,
+                    "nextn_predict_layers is not smaller"),
+              "nextn_predict_layers >= block_count is refused");
+        const fixture::Kv fl = fixture::f32(p + "nextn_predict_layers", 1.0f);
+        check(has(run(d.path, with(full_keys(), fl.key, &fl)).read_err, "nextn_predict_layers is not an integer"),
+              "a float where the MTP count belongs is refused");
+    }
+    {
         // Qwen3.8-27B's own keys (qwen35, dense): the reader names the architecture, not the first qwen4exp key it
         // misses (which is what generate printed before the reader checked the name)
         const std::vector<fixture::Kv> dense = {

@@ -31,6 +31,15 @@
 
 namespace strata::kernels {
 
+// The two kernels below are written for Flash-Next's shape (core/geometry.hpp): 256 wide, 12 query heads per KV
+// head.  A build compiled for another geometry (q4_lite, Qwen4-35B-A3B, has 8) must not run them: `kPattnShape`
+// turns the path off, so the usual QSA attention serves and the build does not hinge on a shape nobody validated
+// here.  The entry points check the model's own shapes as well.
+constexpr int HD = 256;
+constexpr int G = 12;
+constexpr bool kPattnShape = HD == strata::core::kCompiledGeometry.head_dim &&
+                             G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;
+
 // STRATA_PATTN_SM60=1 turns it on (a tester switch, read once).  In a build without the sm_6x kernels it says so and stays off.
 int pattn_mode() {
     static const int m = [] {
@@ -47,17 +56,22 @@ int pattn_mode() {
         return 0;
 #endif
     }();
-    return m;
+    // the kernels are Flash-Next's shape, so a build compiled for another geometry never runs them
+    static const bool shape = [] {
+        if (m == 1 && !kPattnShape)
+            std::fprintf(stderr, "strata pattn: STRATA_PATTN_SM60 is set, but these kernels are compiled for "
+                                 "%lld query heads per KV head and the '%s' shape has %lld; the usual attention runs\n",
+                         (long long) (strata::core::kCompiledGeometry.n_head /
+                                      strata::core::kCompiledGeometry.n_head_kv),
+                         strata::core::kGeometryName, (long long) G);
+        return m == 1 && kPattnShape;
+    }();
+    return shape ? 1 : 0;
 }
 
 #if STRATA_PATTN_BUILT
 namespace {
 
-constexpr int HD = 256;
-constexpr int G = 12;
-static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-              G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
-              "qsa_pattn is compiled for core/geometry.hpp");
 constexpr int CHUNK = 64;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
