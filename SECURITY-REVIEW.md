@@ -174,6 +174,20 @@ Passed since the first draft of this record, on this branch:
   guard reaches the binary.  SHA-256
   `1CB382E81AFBC59DA0485DC313B3D9B4796C33424E9DC63244F89609656A8A3E`.
   Nothing was *loaded* — no model, no sidecar, no inference.
+- **Findings 2 and 3 re-run on this branch - PASSED.**  Both guard suites were
+  rebuilt and run here with MSVC 14.51 (`cl /W4 /utf-8 /std:c++17`), which is
+  what the earlier result was owed:
+  `df2_pack_guard_test.exe` — the real 35B DF2P pack accepted, 19 crafted packs
+  refused with the expected reason each (including the `0xFFFFFFFF` case, which
+  reports `directory extends past end of file`), then
+  `df2 pack guard checks: all cases passed`; exit 0.
+  `metal_tensor_bounds_test.exe` — `metal tensor bounds: all checks passed`;
+  exit 0.  Both live in `build\` as `df2_pack_guard_test.exe` and
+  `metal_tensor_bounds_test.exe`; sources are
+  `engine/tests/core/df2_pack_guard_test.cpp` and
+  `engine/tests/metal/metal_tensor_bounds_test.cpp`.
+  The Metal test covers the arithmetic of `gguf_tensor_in_bounds`; it still
+  does not exercise the patched `gguf_metal_load_tensor`, which needs a Mac.
 
 Not run — the remaining honest gaps:
 
@@ -181,11 +195,11 @@ Not run — the remaining honest gaps:
   It compiles, which is the strongest claim this record can make for it.  A
   file whose `text_config.num_experts`, Section 3 directory length and
   `num_experts_per_layer` disagree is still the test, and it has not been
-  built.
-- The HIP / SYCL / Metal target builds, the full CTest suite, the
-  `terminal/tests/terminal` Python suites, model load, server start and
-  inference.
-- The earlier review *did* compile and run `df2_pack_guard_test.cpp` and
-  `metal_tensor_bounds_test.cpp` with `cl /W4 /utf-8` on MSVC 14.44 (57 checks,
-  all passing).  That result belongs to `local-fixes`; it should be re-run on
-  this branch before those two guards are trusted here.
+  built.  Unlike findings 2 and 3, this guard has no unit test of its own.
+- The HIP / SYCL / Metal target builds, the full CTest suite, model load,
+  server start and inference.
+- The `terminal/tests/terminal` Python suites.  `python -m pytest` there
+  cannot collect: 46 of its modules import `textual`, `jinja2` or `regex`,
+  which are not installed in this environment, and the run aborts at
+  collection.  This is an environment gap, not a failure of the branch; the
+  suite has not been made to pass here.
