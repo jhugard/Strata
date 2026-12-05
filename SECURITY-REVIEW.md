@@ -188,6 +188,15 @@ Passed since the first draft of this record, on this branch:
   `engine/tests/metal/metal_tensor_bounds_test.cpp`.
   The Metal test covers the arithmetic of `gguf_tensor_in_bounds`; it still
   does not exercise the patched `gguf_metal_load_tensor`, which needs a Mac.
+- The `strata-q4-lite` engine **accepts every flag of a Qwen4 Compact serve
+  line**.  The argv was taken from `serve/qwen4_kind.py` `strata_engine_args()`
+  with the real run config, and the engine was run with `--model` pointed at a
+  file that does not exist: it parsed the whole line and stopped with exit 1 at
+  `open: Failed to open .strata file`.  `--ple-gguf`, `--max-ctx`, `--kv int8`,
+  `--mtp` and `--spec 2` are therefore all understood by 0.1.75.0 — an unknown
+  flag would have exited 2 at parse time instead.  `--chunk` was supplied so
+  the engine skipped its own `cudaMemGetInfo` sizing probe before the open,
+  which is what made the check safe to run on a card holding a live server.
 
 Not run — the remaining honest gaps:
 
@@ -198,8 +207,24 @@ Not run — the remaining honest gaps:
   built.  Unlike findings 2 and 3, this guard has no unit test of its own.
 - The HIP / SYCL / Metal target builds, the full CTest suite, model load,
   server start and inference.
-- The `terminal/tests/terminal` Python suites.  `python -m pytest` there
-  cannot collect: 46 of its modules import `textual`, `jinja2` or `regex`,
-  which are not installed in this environment, and the run aborts at
-  collection.  This is an environment gap, not a failure of the branch; the
-  suite has not been made to pass here.
+- The `terminal/tests/terminal` Python suites, with a number attached rather
+  than a blank: **53 failed, 5281 passed, 160 skipped, 2307 subtests passed**
+  (`terminal\.venv\Scripts\python.exe -m pytest tests/terminal -q`, 47 min).
+  The system `python` cannot even collect the suite — 46 modules import
+  `textual`, `jinja2` or `regex`, which only the Terminal's own venv has.  All
+  53 failures were read and are environment, not branch:
+  - 22 need a Windows symlink, and this shell is not a developer-mode or
+    elevated one — `OSError: [WinError 1314] A required privilege is not held
+    by the client` from `pathlib.symlink_to`.  This includes the two tests that
+    check the guard behaviour of findings elsewhere, `test_recipes`
+    "recipe_file_cannot_inject_shell_kind_or_symlink" and `test_monitor_bundle`
+    "bundle_verification_rejects_large_or_linked_input": the test dies building
+    its fixture, before the code under test runs, so **the recipe and monitor
+    bundle symlink checks remain unverified here**.
+  - 28 are the Hy4-Flash planner, which first calls `require_gguf_engine` and
+    refuses `C:\Tools\Niko1221\Strata\build\strata.exe` — the CPU-only build
+    left in this checkout — so none of those planning paths is reachable.
+  - 1, `test_no_acquisition` "start_and_serve_modules_do_not_load_installer_code",
+    fails because it walks `sys.modules` and finds `jinja2` under `.venv`, the
+    venv layout it was not written for.
+  Nothing among the 53 points at the code this review changed.
