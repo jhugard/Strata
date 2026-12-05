@@ -447,6 +447,8 @@ int main(int argc, char** argv) {
     if (use_mtp) {
         Q4File mf;
         if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
+        // Same check every other reader of a .strata file makes before indexing the expert directory.
+        if (!mf.validate_directory(err)) { std::fprintf(stderr, "MTP directory: %s\n", err.c_str()); return 1; }
         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
