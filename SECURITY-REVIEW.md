@@ -24,7 +24,7 @@ branch.
 
 | # | Severity | File | Lines | Vulnerability | Confidence | Fixed on this branch |
 |---|----------|------|-------|---------------|------------|----------------------|
-| 1 | 🟡 MEDIUM | `engine/src/q4lite/q4_mtp.cu`, `engine/src/q4lite/q4_main.cpp` | 237-252, 449-451 | The q4_lite MTP sidecar's expert loop is bounded by a fourth integer.  The loop runs `text_config.num_experts` times; the directory it indexes is the Section 3 entry count; `validate_directory` compares that directory against `num_experts_per_layer` in the manifest.  Nothing ties the loop bound to the directory, and `Q4File::expert()` does not check its index.  A file whose three fields disagree gets an out-of-range read. | 6/10 — unconfirmed static analysis: no malicious file was built, and no build was run | Yes — `015ffd953` |
+| 1 | 🟡 MEDIUM | `engine/src/q4lite/q4_mtp.cu`, `engine/src/q4lite/q4_main.cpp` | 237-252, 449-451 | The q4_lite MTP sidecar's expert loop is bounded by a fourth integer.  The loop runs `text_config.num_experts` times; the directory it indexes is the Section 3 entry count; `validate_directory` compares that directory against `num_experts_per_layer` in the manifest.  Nothing ties the loop bound to the directory, and `Q4File::expert()` does not check its index.  A file whose three fields disagree gets an out-of-range read. | 7/10 — read end to end and the fix compiles; no crafted file was ever loaded | Yes — `015ffd953` |
 | 2 | ⚪ LOW | `terminal/tools/download_source.py`, `terminal/tools/quantscope.py` | 80-127, 35-36 | `www.modelscope.cn` is a new host Strata talks to, and with the default `--source auto` it is contacted *before* any hash is checked: `measure()` opens four range requests against it to time it against Hugging Face.  A file from either host is still checked against the same pinned SHA-256, so nothing can arrive unchecked; what the probe leaks is that this computer asked, and how fast it answered. | 9/10 — read the code path end to end | No — by design; `--source huggingface` turns it off |
 | 3 | ⚪ LOW | `terminal/strata_control/updater.py` | 2074-2110 | `expire_fallback_pin()` runs on every start.  When Strata rolled itself back to an older engine because a newer one failed, and something else later installs a newer engine, Strata adopts the newer engine again and marks it "unproven" — its next real start is its test.  A pin *you* made is left alone, and an engine that already failed is left alone, so it cannot loop.  The effect is that a failing engine can be retried by a path that was not the update. | 8/10 — read the state machine; not exercised | No — by design |
 
@@ -99,7 +99,9 @@ Say plainly, so nobody reads more into the clean list than it holds:
   bounds — how a file's numbers are checked before they are used — not for
   arithmetic correctness inside the kernels.  A kernel that reads past a slab
   for a reason other than a bad header is out of scope here and still possible.
-- The **Metal, HIP and SYCL** target builds were not compiled and their
+  The CUDA target now compiles (see Validation), so a defect in that code would
+  have to be a logic one, not a build one.
+- The **HIP and SYCL** target builds were not compiled and their
   platform-specific code was read only where a CUDA finding had a twin.  The
   Metal *target* needs Apple silicon and is left to CI
   (`.github/workflows/metal-build.yml`).
@@ -161,15 +163,29 @@ Passed, on this branch:
   and `terminal/engine/strata.exe` hashed identical before and after
   (`7C604B1B…4F4D`, 0.1.59.1).  It is untracked, so a switch cannot touch it.
 
-Not run — this is the honest part, and it applies to finding 1 above:
+Passed since the first draft of this record, on this branch:
 
-- **The MTP directory guard has never been compiled or executed.**  It was
-  written from reading.  Compiling `strata-q4-lite` for `sm_120` is the next
-  step and is the first thing that will test it.
-- The CUDA / HIP / SYCL / Metal target builds, the full CTest suite, the
+- `strata-q4-lite` built for `sm_120` — the file-supplied integer guard of
+  finding 1 is **compiled**.  `cmake -S engine/src/q4lite -B build-q4lite-desktop
+  -G Ninja -DQ4LITE_CUDA_ARCH=120` with MSVC 14.51 / CUDA 13.3.73: 68/68
+  targets, no errors, `strata-q4-lite.exe` links and `--version` answers
+  `strata-q4-lite 0.1.75.0` with exit 0.  The guard's own unit,
+  `q4lite_gpu.dir/q4_mtp.cu.obj`, is one of the 68 and built clean, so the
+  guard reaches the binary.  SHA-256
+  `1CB382E81AFBC59DA0485DC313B3D9B4796C33424E9DC63244F89609656A8A3E`.
+  Nothing was *loaded* — no model, no sidecar, no inference.
+
+Not run — the remaining honest gaps:
+
+- **The MTP directory guard has never been executed against a crafted file.**
+  It compiles, which is the strongest claim this record can make for it.  A
+  file whose `text_config.num_experts`, Section 3 directory length and
+  `num_experts_per_layer` disagree is still the test, and it has not been
+  built.
+- The HIP / SYCL / Metal target builds, the full CTest suite, the
   `terminal/tests/terminal` Python suites, model load, server start and
   inference.
 - The earlier review *did* compile and run `df2_pack_guard_test.cpp` and
   `metal_tensor_bounds_test.cpp` with `cl /W4 /utf-8` on MSVC 14.44 (57 checks,
   all passing).  That result belongs to `local-fixes`; it should be re-run on
-  this branch before the guard is trusted here.
+  this branch before those two guards are trusted here.
