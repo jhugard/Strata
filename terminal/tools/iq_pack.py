@@ -441,6 +441,22 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     return 0
 
 
+def mtp_blocks(model: Model) -> set:
+    """The blocks that belong to the model's MTP (multi-token-prediction) draft head rather than to its trunk.
+
+    The engine reads `<arch>.nextn_predict_layers` and EXCLUDES those blocks from the geometry it runs (see
+    `read_geometry()` in engine/include/strata/artifact/gguf_reader.hpp): Qwen4-35B-A3B ships 41 blocks, runs the
+    first 40 and keeps the last one as an MTP drafter.  A pack that indexed it would make `native_experts.txt`
+    name a layer the engine does not have.  Empty for a model without the key, so every other pack is unchanged."""
+    for g in model.files:
+        n = next((v for k, v in g.metadata.items() if k.endswith(".nextn_predict_layers")), None)
+        if n:
+            listed = sorted({int(name.split(".")[1]) for name in model.where
+                             if name.startswith("blk.")})
+            return set(listed[-int(n):]) if listed else set()
+    return set()
+
+
 def expert_layout(model: Model, src: pathlib.Path):
     """The pack's expert table: (layout rows, native_experts.txt text, n_expert, total bytes), or an error string.
     Each role is resolved by name in whichever shard holds it, and its offset is absolute in THAT shard: two
@@ -450,7 +466,12 @@ def expert_layout(model: Model, src: pathlib.Path):
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
-    # Enumerate routing blocks after the dense prefix.
+    # Enumerate routing blocks after the dense prefix, skipping the MTP draft head's blocks.
+    mtp = mtp_blocks(model)
+    if mtp:
+        exps = [n for n in exps if int(n.split(".")[1]) not in mtp]
+        print("nextn_predict_layers: %d MTP block(s) (%s) are not packed - the engine runs the trunk without them"
+              % (len(mtp), ", ".join(str(b) for b in sorted(mtp))))
     blocks = sorted({int(n.split(".")[1]) for n in exps})
     block_base = blocks[0]
     # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ

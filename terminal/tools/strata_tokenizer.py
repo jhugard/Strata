@@ -60,6 +60,10 @@ UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
 # Writing the QWEN3 pattern for `qwen35` looks right, round-trips perfectly, and is wrong: a combining mark
 # is `\p{M}`, so without it the mark gets swallowed into the following punctuation run and a token like `_j`
 # never forms.  It cost 3 strings out of 1875 and only `tokenize_oracle_check` could see it.
+#
+# Qwen4 (GGUF `tokenizer.ggml.pre` = "qwen4") splits with this SAME rule: its `tokenizer-compat/tokenizer.json`
+# Split regex, transcribed 2026-12-04, is this string character for character, and its README says the model
+# "uses the same BPE vocabulary as the Qwen3.5 series".  The name is mapped here, not the pattern re-declared.
 
 QWEN35_PATTERN = (
     r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
@@ -154,7 +158,7 @@ def pre_tokenizer_kind(pre) -> str | None:
     """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", "o200k", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
-    if p == "qwen35":
+    if p == "qwen35" or p == "qwen4":
         return "qwen35"
     if p == "qwen2":
         return "qwen2"
