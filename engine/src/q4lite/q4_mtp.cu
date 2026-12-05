@@ -234,6 +234,18 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, tot - done));
             if (!f.reader().read_at(base + done, raw.data() + done, n, err)) return false;
         }
+        // The loop below indexes the Section 3 directory layer 0's way, but its bound comes from
+        // text_config.num_experts while the directory's length comes from the top-level
+        // num_physical_layers x num_experts_per_layer: three file-supplied numbers, nothing tying them
+        // together.  Check the bound against the directory that is really there before indexing it.
+        const size_t n_dir = f.reader().expert_directory().size();
+        const size_t per_layer = f.man().n_experts_per_layer < 0 ? 0 : (size_t) f.man().n_experts_per_layer;
+        if (c.n_exp <= 0 || (size_t) c.n_exp > n_dir || (size_t) c.n_exp > per_layer) {
+            err = "MTP: text_config declares " + std::to_string(c.n_exp) + " experts, but the sidecar's Section 3 "
+                  "directory holds " + std::to_string(n_dir) + " entries, " +
+                  std::to_string(f.man().n_experts_per_layer) + " to a layer";
+            return false;
+        }
         std::vector<ExpertDesc> desc(c.n_exp);
         std::vector<size_t> at(c.n_exp);
         size_t cur = 0;
