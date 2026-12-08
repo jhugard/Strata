@@ -860,6 +860,20 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
         // no activation scale).  The kernels expect fp16 S_xd[I] first and read it as a divisor, so the experts are repacked at load into [S_xd = 1.0 x I][W_gu][pad][W_dn].
         const uint64_t tot = f.section_bytes(4), base = f.section_offset(4);
         const size_t sx = static_cast<size_t>(c.I_moe) * 2;
+        // Check the counts BEFORE the staging buffer: its size comes from the file's own
+        // declared Section 4 length, and the loop below indexes the Section 3 directory
+        // layer 0's way while its bound comes from text_config.num_experts and the
+        // directory's length from the manifest's num_physical_layers x
+        // num_experts_per_layer -- three file-supplied numbers, nothing tying them
+        // together.  A file that fails the check must not get a host buffer for it.
+        const size_t n_dir = f.reader().expert_directory().size();
+        const size_t per_layer = f.man().n_experts_per_layer < 0 ? 0 : (size_t) f.man().n_experts_per_layer;
+        if (c.n_exp <= 0 || (size_t) c.n_exp > n_dir || (size_t) c.n_exp > per_layer) {
+            err = "MTP: text_config declares " + std::to_string(c.n_exp) + " experts, but the sidecar's Section 3 "
+                  "directory holds " + std::to_string(n_dir) + " entries, " +
+                  std::to_string(f.man().n_experts_per_layer) + " to a layer";
+            return false;
+        }
         std::vector<uint8_t> raw(static_cast<size_t>(tot));
         constexpr size_t kStage = 64ull << 20;
         for (uint64_t done = 0; done < tot; done += kStage) {

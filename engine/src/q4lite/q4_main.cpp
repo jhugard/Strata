@@ -725,6 +725,13 @@ int main(int argc, char** argv) {
     if (use_mtp) {
         Q4File mf;
         if (!mf.open(o.mtp, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
+        // Not mf.validate_directory() here.  That check compares a MoE expert directory against the
+        // manifest's own I_moe / D and requires Section 4 to be exactly the sum of those slabs -- the
+        // main model's layout.  A sidecar is a small draft model with its own dimensions and its own
+        // slab plan ("[W_gu][pad to 256][W_dn]" with no S_xd prefix, repacked at load), so the main
+        // model's arithmetic does not describe it: the official 35B sidecar fails it at
+        // "dn_offset 573440 != 574464".  Q4Mtp::load() checks the loop bound against the directory it
+        // indexes and validates every entry it uses instead, which is the check this format can take.
         if (!mtp.load(mf, o.device, err)) { std::fprintf(stderr, "MTP load: %s\n", err.c_str()); return 1; }
         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
