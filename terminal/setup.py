@@ -59,6 +59,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import threading
 import time
@@ -2889,11 +2890,22 @@ def _tool_version(path, name):
 
 
 def find_tool(name):
-    """The tool the build uses (cmake, ninja): the one pip installed next to THIS Python first (the virtualenv's own, #3822), then PATH,
-    then ~/.local/bin.  One that does not run (a pip launcher whose Python is gone) is skipped, and so is a cmake older than the
-    one CMakeLists.txt needs while another is found; with only an older one it is returned and the build says so."""
+    """The tool the build uses (cmake, ninja): the one pip installed next to THIS Python first (the virtualenv's own, #3822), then the
+    real binary of the pip package under site-packages, then PATH, then ~/.local/bin.  One that does not run (a pip launcher whose
+    Python is gone) is skipped, and so is a cmake older than the one CMakeLists.txt needs while another is found; with only an older
+    one it is returned and the build says so."""
     exe = name + (".exe" if WIN else "")
     candidates = [str(d / exe) for d in (Path(sys.executable).parent / "Scripts", Path(sys.executable).parent) if (d / exe).exists()]
+    # what pip puts in Scripts for cmake is only a launcher that re-runs the interpreter pip itself ran under; when that one is gone
+    # (a venv made on top of another, later deleted) the launcher answers nothing, setup stops with "cmake / ninja not found after
+    # installing them" and pip - which sees the package as installed - cannot repair it by itself.  The package's real binary lives
+    # under <site-packages>/cmake/data/bin (ninja ships its exe in Scripts directly, so it has nothing to add here).
+    try:
+        real = Path(sysconfig.get_paths()["purelib"]) / name / "data" / "bin" / exe
+        if real.is_file() and str(real) not in candidates:
+            candidates.append(str(real))
+    except Exception:
+        pass
     on_path = shutil.which(name)
     if on_path and on_path not in candidates:
         candidates.append(on_path)
@@ -10222,12 +10234,86 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
                                *toolkit_root_defs(nvcc)])
 
 
+def build_q4_lite_engine(gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
+    """Compile the q4_lite shape engine locally when `--build` is passed (#6588 for the other shapes).  The Qwen4-35B-A3B component holds TWO programs
+    (strata_control/qwen4_family.py): `strata` is `engine/` configured with -DSTRATA_GEOMETRY=q4_lite (the GGUF build) and `strata-q4-lite` is
+    `engine/src/q4lite`, its own CMake project (the standalone host of the .strata builds).  Without this branch, `--build` on a Qwen4 model fell
+    through to shape_engine_fetch() and downloaded the feed's prebuilt engine.  Both programs + `BUILD.json` land in `home()/engine-q4_lite`, like the
+    other shape engines.  NVIDIA only for now: on HIP or the Mac this returns None and setup keeps the component the feed offers (the way ling32 does)."""
+    if hip or sys.platform == "darwin":
+        return None
+    src = engine_src()
+    if not (src / "CMakeLists.txt").is_file():
+        fail(f"cannot compile q4_lite locally: engine source not found at {src}")
+    if not (src / "src" / "q4lite" / "CMakeLists.txt").is_file():
+        fail(f"cannot compile q4_lite locally: engine source for strata-q4-lite not found at {src / 'src' / 'q4lite'}")
+    out_dir = home() / f"engine-{qwen4_family.SHAPE}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # the same rule shape_engine_cuda_defs() follows for the other shapes: every usable card in the PC, the toolkit setup picked (#6952),
+    # and install_build_tools hands back its vcvars64.bat, which the two cmake_build() calls below wrap the compiles in (#881)
+    archs = local_build_archs(gpu.get("archs", [gpu["arch"]]), gpus())
+    nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": cuda_tk}, yes)
+    cuda_defs = forward_slash_defs([f"-DCMAKE_CUDA_ARCHITECTURES={';'.join(str(x) for x in archs)}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
+                                    *toolkit_root_defs(nvcc)])
+    # Windows: the q4lite project's compiler check at project() builds Debug with /Zi and a separate PDB, which on some PCs dies with
+    # "C1902 Program database manager mismatch" (measured, this source tree, VS 2022 and VS 2026 alike); the three switches make the
+    # try-compile build Release with embedded debug info.  Nothing on this path is cached from a Debug try-compile after that.
+    msvc_fix = ["-DCMAKE_TRY_COMPILE_CONFIGURATION=Release", "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
+                "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded"] if WIN else []
+    say("  compiling the Qwen4-35B-A3B engine pair locally (--build): strata at the q4_lite geometry, then strata-q4-lite ...")
+    cmake_build(src, src / f"build-{qwen4_family.SHAPE}", "strata",
+                ["-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                 "-DSTRATA_Q6K_EXPERTS=ON", *cuda_defs, *msvc_fix],
+                vcvars, "build-q4-lite-engine.bat")
+    cmake_build(src / "src" / "q4lite", src / f"build-{qwen4_family.STRATA_PROGRAM}", qwen4_family.STRATA_PROGRAM,
+                [f"-DQ4LITE_CUDA_ARCH={';'.join(str(x) for x in archs)}", "-DQ4LITE_VENDORED_ZSTD=ON", *cuda_defs, *msvc_fix],
+                vcvars, "build-q4-lite-host.bat")
+    staged = []
+    for bdir, program in ((src / f"build-{qwen4_family.SHAPE}", qwen4_family.GGUF_PROGRAM), (src / f"build-{qwen4_family.STRATA_PROGRAM}", qwen4_family.STRATA_PROGRAM)):
+        exe = qwen4_family.program_file(program)
+        built = next((c for c in (bdir / exe, bdir / "Release" / exe) if c.is_file()), None)
+        if built is None:
+            fail(f"local build of {program} finished but {exe} was not found in {bdir}")
+        dst = out_dir / exe
+        shutil.copy2(built, dst)
+        if not WIN:
+            dst.chmod(dst.stat().st_mode | 0o755)
+        staged.append(program)
+    meta = {"version": "local", "backend": "cuda", "source": "local", "shape": qwen4_family.SHAPE,
+            "entrypoint": qwen4_family.GGUF_PROGRAM, "programs": staged}
+    (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    ok(f"built the q4_lite pair locally: {', '.join(staged)} in {out_dir}")
+    # the picture reader (docs/QWEN4_35B.md section 10): without strata-vision.exe beside the engines, install_qwen4_gguf
+    # silently turns pictures off for this model even when mmproj-BF16.gguf is downloaded.  Built here, in the vcvars the
+    # engines compiled under, and copied into the same folder.
+    vexe = out_dir / VEXE
+    try:
+        if not vexe.is_file():
+            say("  compiling the image encoder (strata-vision, native CPU build) ...")
+            cmake_build(ROOT / "tools" / "vision", ROOT / f"build-vision-{qwen4_family.SHAPE}", "strata-vision",
+                        ["-DSTRATA_VISION_CUDA=OFF", "-DSTRATA_PORTABLE=OFF", *msvc_fix],
+                        vcvars, "build-q4-lite-vision.bat")
+            built_v = next((c for c in (ROOT / f"build-vision-{qwen4_family.SHAPE}" / "bin" / VEXE,
+                                        ROOT / f"build-vision-{qwen4_family.SHAPE}" / VEXE) if c.is_file()), None)
+            if built_v is None:
+                fail(f"the image encoder build finished but {VEXE} was not found in ROOT / build-vision-{qwen4_family.SHAPE}")
+            shutil.copy2(built_v, vexe)
+    except Exception as e:                                        # noqa: BLE001 - the engine pair is built; a reader failure is a warning, not a lost build
+        warn(f"the image encoder did not compile ({e}): run the strata-vision build by hand (docs/QWEN4_35B.md section 10) "
+             f"and copy {VEXE} into {out_dir}")
+        return out_dir
+    ok(f"image encoder: {vexe}")
+    return out_dir
+
+
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
     """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, qwen4_family.SHAPE):
         return None
+    if shape == qwen4_family.SHAPE:
+        return build_q4_lite_engine(gpu, hip, cuda_tk, yes)
     src = engine_src()
     if not (src / "CMakeLists.txt").is_file():
         fail(f"cannot compile {shape} locally: engine source not found at {src}")
@@ -10292,10 +10378,13 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, qwen4_family.SHAPE):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
             if eng is not None:
-                exe_path = eng / shape_engine.exe_name(shape)
+                # a component with two programs (q4_lite) names the one this model's source runs on: the .strata tiers use the
+                # standalone host, the GGUF build the geometry engine (qwen4_family.PROGRAM_BY_SOURCE_BACKEND)
+                program = SHAPE_ENGINE.get("program") or shape_engine.exe_name(shape).removesuffix(".exe")
+                exe_path = eng / qwen4_family.program_file(program) if shape == qwen4_family.SHAPE else eng / shape_engine.exe_name(shape)
                 SHAPE_ENGINE["local_exe"] = str(exe_path)
                 meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
                 lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []

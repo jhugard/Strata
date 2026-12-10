@@ -17,7 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import setup  # noqa: E402
-from strata_control import shape_engine  # noqa: E402
+from strata_control import qwen4_family, shape_engine  # noqa: E402
 
 NVCC = "/usr/local/cuda-13.1/bin/nvcc"
 
@@ -83,6 +83,104 @@ class ShapeEngineBuild(unittest.TestCase):
             cfg, tools = self.build(shape, {"arch": 86, "archs": [86]}, hip=True)
             self.assertFalse([d for d in cfg if d.startswith("-DCMAKE_CUDA")], shape)
             tools.assert_not_called()
+
+
+class Qwen4ShapeBuild(unittest.TestCase):
+    """q4_lite is TWO programs: `strata` (engine/ at the q4_lite geometry) and `strata-q4-lite`
+    (engine/src/q4lite). --build has to compile both, or a Qwen4 model falls through to the
+    downloaded component.  The picture reader (strata-vision) joins them: without it beside the
+    engines, install_qwen4_gguf silently turns pictures off.  cmake_build is recorded instead of
+    run: it would compile."""
+
+    def build(self, gpu, *, hip=False, cards=(), nvcc=NVCC, win=None, vision_fails=False):
+        tools = mock.Mock(return_value=(nvcc, "/opt/vcvars64.bat"))
+        calls = []
+
+        def fake_cmake_build(src, bdir, target, defs, vcvars, bat_name):
+            calls.append((src, Path(bdir), target, list(defs), vcvars))
+            if target == "strata-vision" and vision_fails:
+                raise RuntimeError("no compiler in this fantasy")
+            if Path(bdir).name.startswith("build-vision"):
+                exe = Path(bdir) / "bin" / setup.VEXE      # the vision project lands its exe in bin/
+            else:
+                exe = Path(bdir) / qwen4_family.program_file(target)
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text("", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src, home = Path(tmp) / "engine", Path(tmp) / "terminal"
+            (src / "src" / "q4lite").mkdir(parents=True)
+            (src / "CMakeLists.txt").write_text("", encoding="utf-8")
+            (src / "src" / "q4lite" / "CMakeLists.txt").write_text("", encoding="utf-8")
+            home.mkdir()
+            patches = [mock.patch.object(setup, "engine_src", return_value=src),
+                       mock.patch.object(setup, "home", return_value=home),
+                       mock.patch.object(setup, "ROOT", home),            # build-vision-q4_lite lands in the fake repo root
+                       mock.patch.object(setup, "gpus", return_value=list(cards)),
+                       mock.patch.object(setup, "install_build_tools", tools),
+                       mock.patch.object(setup, "cmake_build", side_effect=fake_cmake_build)]
+            if win is not None:
+                patches.append(mock.patch.object(setup, "WIN", win))
+            warned = []
+            with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+                for p in patches:
+                    stack.enter_context(p)
+                stack.enter_context(mock.patch.object(setup, "warn", side_effect=lambda *a, **k: warned.append(" ".join(map(str, a)))))
+                out = setup.build_shape_engine(qwen4_family.SHAPE, gpu, hip, 13, True)
+            meta = __import__("json").loads((out / "BUILD.json").read_text(encoding="utf-8")) if out else None
+        return calls, meta, out, warned
+
+    def test_both_programs_get_compiled_and_staged(self):
+        calls, meta, _out, _warned = self.build({"arch": 89, "archs": [89]}, cards=[card(0, 89)])
+        self.assertEqual([c[2] for c in calls], ["strata", "strata-q4-lite", "strata-vision"])
+        self.assertTrue(str(calls[1][0]).replace("\\", "/").endswith("engine/src/q4lite"), calls[1][0])
+        self.assertTrue((calls[0][1].parent.parent / "terminal" / "engine-q4_lite" / qwen4_family.EXE).is_file())
+        self.assertEqual(meta["programs"], ["strata", "strata-q4-lite"])
+        self.assertEqual(meta["shape"], "q4_lite")
+        self.assertEqual(calls[0][4], "/opt/vcvars64.bat")       # the vcvars install_build_tools handed back (#881)
+
+    def test_the_geometry_and_arch_switches_are_there(self):
+        calls, _meta, _out, _warned = self.build({"arch": 89, "archs": [89]}, cards=[card(0, 89), card(1, 120, 32.0)])
+        first, second = " ".join(calls[0][3]), " ".join(calls[1][3])
+        self.assertIn("-DSTRATA_GEOMETRY=q4_lite", first)
+        self.assertIn("-DQ4LITE_CUDA_ARCH=89;120", second)
+        self.assertIn("-DQ4LITE_VENDORED_ZSTD=ON", second)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=89;120", first)
+        self.assertIn(f"-DCMAKE_CUDA_COMPILER={NVCC}", second)
+
+    def test_windows_paths_get_forward_slashes(self):
+        """#5694 applies here too: this configure names the toolkit in a -D value."""
+        nvcc = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1\bin\nvcc.exe"
+        calls, _meta, _out, _warned = self.build({"arch": 86, "archs": [86]}, cards=[card(0, 86)], nvcc=nvcc, win=True)
+        self.assertIn("-DCMAKE_CUDA_COMPILER=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.1/bin/nvcc.exe", " ".join(calls[0][3]))
+        self.assertIn("-DCMAKE_TRY_COMPILE_CONFIGURATION=Release", " ".join(calls[1][3]))   # the C1902 workaround on MSVC
+
+    def test_the_picture_reader_is_built_native_and_staged(self):
+        """docs/QWEN4_35B.md section 10: Qwen4-35B-A3B's pictures need strata-vision beside the engines, or
+        install_qwen4_gguf turns them off.  Native CPU build, the vcvars the engines compiled under."""
+        calls, _meta, out, warned = self.build({"arch": 89, "archs": [89]}, cards=[card(0, 89)], win=True)
+        vision = calls[-1]
+        self.assertEqual(vision[2], "strata-vision")
+        self.assertEqual(vision[4], "/opt/vcvars64.bat")
+        defs = " ".join(vision[3])
+        self.assertIn("-DSTRATA_VISION_CUDA=OFF", defs)               # the CPU tower (qwen4 has no GPU reader path in setup)
+        self.assertIn("-DSTRATA_PORTABLE=OFF", defs)                  # this PC's own CPU, like docs section 10
+        self.assertTrue((out / setup.VEXE).is_file())
+        self.assertEqual(warned, [])
+
+    def test_a_failing_picture_reader_leaves_the_engines_built(self):
+        """A vision compile failure must not lose the engine pair: the build result stands, with a warning."""
+        calls, meta, out, warned = self.build({"arch": 89, "archs": [89]}, cards=[card(0, 89)], win=True, vision_fails=True)
+        self.assertEqual([c[2] for c in calls], ["strata", "strata-q4-lite", "strata-vision"])
+        self.assertEqual(meta["programs"], ["strata", "strata-q4-lite"])
+        self.assertTrue((out / qwen4_family.EXE).is_file())
+        self.assertFalse((out / setup.VEXE).is_file())
+        self.assertTrue(warned and "strata-vision" in warned[0], warned)
+
+    def test_hip_and_mac_keep_the_downloaded_component(self):
+        for hip, plat in ((True, "linux"), (False, "darwin")):
+            with mock.patch.object(setup.sys, "platform", plat), contextlib.redirect_stdout(io.StringIO()):
+                self.assertIsNone(setup.build_shape_engine(qwen4_family.SHAPE, {"arch": 86, "archs": [86]}, hip, 13, True))
 
 
 if __name__ == "__main__":
