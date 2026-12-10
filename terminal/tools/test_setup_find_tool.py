@@ -1,4 +1,8 @@
-"""setup.find_tool takes the virtualenv's own cmake before a PATH one and skips a cmake older than CMakeLists.txt needs (#3822).
+"""setup.find_tool takes the virtualenv's own cmake before a PATH one and skips a cmake older than CMakeLists.txt needs (#3822),
+and falls back to the pip package's real binary under site-packages when the Scripts launcher does not run: pip bakes the interpreter
+that ran it into that launcher, so a venv made on top of another, later deleted, leaves a cmake.exe that answers nothing while pip
+calls the package installed ("cmake / ninja not found after installing them", and `pip install -r requirements-build.txt` fixes
+nothing).
 
     python -m unittest tools.test_setup_find_tool
 """
@@ -59,6 +63,43 @@ class FindTool(unittest.TestCase):
     def test_a_launcher_that_does_not_run_is_skipped(self):
         got, _ = self.find({self.venv_tool(): (False, ()), "/usr/bin/cmake": (True, (3, 30, 0))}, "/usr/bin/cmake")
         self.assertEqual(got, "/usr/bin/cmake")
+
+
+class FindToolDeadPipLauncher(unittest.TestCase):
+    """The PC this was found on: the venv was made over another, later deleted, so Scripts\\cmake.exe (a pip launcher) points at a
+    python that is gone and answers nothing; setup stopped at "cmake / ninja not found after installing them".  The package's real
+    binary under site-packages runs fine and is what the build should get."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.scripts = self.root / "venv" / "Scripts"
+        self.scripts.mkdir(parents=True)
+        (self.scripts / "python.exe").write_text("", encoding="utf-8")
+        self.launcher = self.scripts / "cmake.exe"
+        self.launcher.write_text("", encoding="utf-8")
+        self.real = self.root / "site-packages" / "cmake" / "data" / "bin" / "cmake.exe"
+        self.real.parent.mkdir(parents=True)
+        self.real.write_text("", encoding="utf-8")
+
+    def find(self, table):
+        with mock.patch.object(setup, "WIN", True), \
+                mock.patch.object(setup.sys, "executable", str(self.scripts / "python.exe")), \
+                mock.patch.object(setup.sysconfig, "get_paths", return_value={"purelib": str(self.root / "site-packages")}), \
+                mock.patch.object(setup.shutil, "which", return_value=None), \
+                mock.patch.object(setup.Path, "home", return_value=self.root / "home"), \
+                mock.patch.object(setup, "_tool_version", side_effect=lambda path, name: table.get(str(path), (False, ()))):
+            return setup.find_tool("cmake"), setup.tool_usable("cmake")
+
+    def test_a_dead_launcher_falls_back_to_the_packages_real_binary(self):
+        got, usable = self.find({str(self.real): (True, (4, 4, 3))})
+        self.assertEqual(got, str(self.real))
+        self.assertTrue(usable)                                  # so ensure_build_tools installs nothing and the compile goes on
+
+    def test_a_launcher_that_runs_still_wins(self):
+        got, _ = self.find({str(self.launcher): (True, (4, 4, 3)), str(self.real): (True, (4, 4, 3))})
+        self.assertEqual(got, str(self.launcher))                # #3822 unchanged: the venv's own cmake comes first
 
 
 if __name__ == "__main__":
