@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import shutil
 import sys
 import tempfile
 import unittest
@@ -92,7 +93,7 @@ class Qwen4ShapeBuild(unittest.TestCase):
     engines, install_qwen4_gguf silently turns pictures off.  cmake_build is recorded instead of
     run: it would compile."""
 
-    def build(self, gpu, *, hip=False, cards=(), nvcc=NVCC, win=None, vision_fails=False):
+    def build(self, gpu, *, hip=False, cards=(), nvcc=NVCC, win=None, vision_fails=False, floor="", toolkit=13):
         tools = mock.Mock(return_value=(nvcc, "/opt/vcvars64.bat"))
         calls = []
 
@@ -107,27 +108,30 @@ class Qwen4ShapeBuild(unittest.TestCase):
             exe.parent.mkdir(parents=True, exist_ok=True)
             exe.write_text("", encoding="utf-8")
 
-        with tempfile.TemporaryDirectory() as tmp:
-            src, home = Path(tmp) / "engine", Path(tmp) / "terminal"
-            (src / "src" / "q4lite").mkdir(parents=True)
-            (src / "CMakeLists.txt").write_text("", encoding="utf-8")
-            (src / "src" / "q4lite" / "CMakeLists.txt").write_text("", encoding="utf-8")
-            home.mkdir()
-            patches = [mock.patch.object(setup, "engine_src", return_value=src),
-                       mock.patch.object(setup, "home", return_value=home),
-                       mock.patch.object(setup, "ROOT", home),            # build-vision-q4_lite lands in the fake repo root
-                       mock.patch.object(setup, "gpus", return_value=list(cards)),
-                       mock.patch.object(setup, "install_build_tools", tools),
-                       mock.patch.object(setup, "cmake_build", side_effect=fake_cmake_build)]
-            if win is not None:
-                patches.append(mock.patch.object(setup, "WIN", win))
-            warned = []
-            with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
-                for p in patches:
-                    stack.enter_context(p)
-                stack.enter_context(mock.patch.object(setup, "warn", side_effect=lambda *a, **k: warned.append(" ".join(map(str, a)))))
-                out = setup.build_shape_engine(qwen4_family.SHAPE, gpu, hip, 13, True)
-            meta = __import__("json").loads((out / "BUILD.json").read_text(encoding="utf-8")) if out else None
+        tmp = tempfile.mkdtemp()                       # not a with-block: the caller reads the staged files after this returns
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        src, home = Path(tmp) / "engine", Path(tmp) / "terminal"
+        (src / "src" / "q4lite").mkdir(parents=True)
+        (src / "CMakeLists.txt").write_text("", encoding="utf-8")
+        (src / "src" / "q4lite" / "CMakeLists.txt").write_text("", encoding="utf-8")
+        home.mkdir()
+        patches = [mock.patch.object(setup, "engine_src", return_value=src),
+                   mock.patch.object(setup, "home", return_value=home),
+                   mock.patch.object(setup, "ROOT", home),              # build-vision-q4_lite lands in the fake repo root
+                   mock.patch.object(setup, "gpus", return_value=list(cards)),
+                   mock.patch.object(setup, "install_build_tools", tools),
+                   mock.patch.object(setup, "cpu_info", return_value=("test CPU", True, False)),
+                   mock.patch.object(setup, "cpu_floor", return_value=floor),
+                   mock.patch.object(setup, "cmake_build", side_effect=fake_cmake_build)]
+        if win is not None:
+            patches.append(mock.patch.object(setup, "WIN", win))
+        warned = []
+        with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+            for p in patches:
+                stack.enter_context(p)
+            stack.enter_context(mock.patch.object(setup, "warn", side_effect=lambda *a, **k: warned.append(" ".join(map(str, a)))))
+            out = setup.build_shape_engine(qwen4_family.SHAPE, gpu, hip, toolkit, True)
+        meta = __import__("json").loads((out / "BUILD.json").read_text(encoding="utf-8")) if out else None
         return calls, meta, out, warned
 
     def test_both_programs_get_compiled_and_staged(self):
@@ -181,6 +185,48 @@ class Qwen4ShapeBuild(unittest.TestCase):
         for hip, plat in ((True, "linux"), (False, "darwin")):
             with mock.patch.object(setup.sys, "platform", plat), contextlib.redirect_stdout(io.StringIO()):
                 self.assertIsNone(setup.build_shape_engine(qwen4_family.SHAPE, {"arch": 86, "archs": [86]}, hip, 13, True))
+
+    def test_a_pascal_card_gets_the_experimental_engine_build(self):
+        """A GTX 1070 Ti (sm_61) could not be built at all: without -DSTRATA_EXPERIMENTAL_SM60=ON, which the Strata
+        engine's own build gets from engine_defs(), engine/cmake/backends/cuda.cmake stops at configure."""
+        calls, _meta, _out, _warned = self.build({"arch": 61, "archs": [61]}, cards=[card(0, 61, 8.0)])
+        self.assertIn("-DSTRATA_EXPERIMENTAL_SM60=ON", " ".join(calls[0][3]))
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61", " ".join(calls[0][3]))
+
+    def test_a_cuda_12_toolkit_gets_the_same_build(self):
+        """CUDA 12 builds the engine that admits the older cards, whatever the card: same definition, same path."""
+        calls, _meta, _out, _warned = self.build({"arch": 86, "archs": [86]}, cards=[card(0, 86)], toolkit=12)
+        self.assertIn("-DSTRATA_EXPERIMENTAL_SM60=ON", " ".join(calls[0][3]))
+
+    def test_an_older_cpu_gets_the_isa_floor_in_both_programs(self):
+        """An Ivy Bridge host (no AVX2) died two ways: the engine refused the AVX2 CPU kernels, and the q4lite
+        project compiled sk_codecs.cpp with -mavx2 unconditionally.  Both now take setup's floor."""
+        calls, _meta, _out, _warned = self.build({"arch": 61, "archs": [61]}, cards=[card(0, 61, 8.0)], floor="avx")
+        self.assertIn("-DSTRATA_ISA_FLOOR=avx", " ".join(calls[0][3]))
+        self.assertIn("-DQ4LITE_ISA_FLOOR=avx", " ".join(calls[1][3]))
+        self.assertNotIn("-mavx2", " ".join(calls[1][3]))
+        # "none" (SSE4.2: Nehalem / Westmere) wants the same tier: the project's "avx" floor adds no -m flags at all
+        calls, *_ = self.build({"arch": 61, "archs": [61]}, cards=[card(0, 61, 8.0)], floor="none")
+        self.assertIn("-DSTRATA_ISA_FLOOR=none", " ".join(calls[0][3]))
+        self.assertIn("-DQ4LITE_ISA_FLOOR=avx", " ".join(calls[1][3]))
+
+    def test_the_host_compiler_of_cuda_12_reaches_both_programs(self):
+        """#1645: CC/CXX/CUDAHOSTCXX have to travel as -D definitions, or a build folder's first configure is the
+        only place they are seen and CUDA 12.8 dies at the last step on a distro g++ that is too new."""
+        with mock.patch.dict(setup.os.environ, {"CXX": "g++-14", "CUDAHOSTCXX": ""}):
+            calls, _meta, _out, _warned = self.build({"arch": 61, "archs": [61]}, cards=[card(0, 61, 8.0)])
+        for name in ("strata", "strata-q4-lite"):
+            defs = " ".join(next(c[3] for c in calls if c[2] == name))
+            self.assertIn("-DCMAKE_CUDA_HOST_COMPILER=g++-14", defs, name)
+
+    def test_a_current_pc_gets_none_of_the_older_hardware_switches(self):
+        """The default path stays as it was: no SM60, no ISA floor, no host compiler."""
+        calls, _meta, _out, _warned = self.build({"arch": 89, "archs": [89]}, cards=[card(0, 89)])
+        for name in ("strata", "strata-q4-lite"):
+            defs = " ".join(next(c[3] for c in calls if c[2] == name))
+            self.assertNotIn("SM60", defs, name)
+            self.assertNotIn("ISA_FLOOR", defs, name)
+            self.assertNotIn("HOST_COMPILER", defs, name)
 
 
 if __name__ == "__main__":

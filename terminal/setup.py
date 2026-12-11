@@ -10255,6 +10255,14 @@ def build_q4_lite_engine(gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) 
     nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": cuda_tk}, yes)
     cuda_defs = forward_slash_defs([f"-DCMAKE_CUDA_ARCHITECTURES={';'.join(str(x) for x in archs)}", f"-DCMAKE_CUDA_COMPILER={nvcc}",
                                     *toolkit_root_defs(nvcc)])
+    # a Pascal / Volta card (below sm_75) and a CUDA 12 toolkit need the same definition the Strata engine's build
+    # gets, or engine/cmake/backends/cuda.cmake stops the configure (measured on a GTX 1070 Ti: -DCMAKE_CUDA_ARCHITECTURES=61
+    # alone is a FATAL_ERROR); the older-CPU build needs its ISA floor in both programs; the CUDA 12 host compiler
+    # travels with them.  All three are no-ops on a current PC, so the default path is unchanged.
+    floor = cpu_floor(cpu_info()[1])
+    floor = "" if floor == "unsupported" else floor
+    host_defs = host_compiler_defs(True)
+    engine_only = [*engine_defs(archs, cuda_tk or 13), *isa_floor_defs(floor, src / f"build-{qwen4_family.SHAPE}", {})]
     # Windows: the q4lite project's compiler check at project() builds Debug with /Zi and a separate PDB, which on some PCs dies with
     # "C1902 Program database manager mismatch" (measured, this source tree, VS 2022 and VS 2026 alike); the three switches make the
     # try-compile build Release with embedded debug info.  Nothing on this path is cached from a Debug try-compile after that.
@@ -10263,10 +10271,15 @@ def build_q4_lite_engine(gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) 
     say("  compiling the Qwen4-35B-A3B engine pair locally (--build): strata at the q4_lite geometry, then strata-q4-lite ...")
     cmake_build(src, src / f"build-{qwen4_family.SHAPE}", "strata",
                 ["-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", "-DSTRATA_BUILD_TESTS=OFF",
-                 "-DSTRATA_Q6K_EXPERTS=ON", *cuda_defs, *msvc_fix],
+                 "-DSTRATA_Q6K_EXPERTS=ON", *cuda_defs, *engine_only, *host_defs, *msvc_fix],
                 vcvars, "build-q4-lite-engine.bat")
+    q4_defs = [f"-DQ4LITE_CUDA_ARCH={';'.join(str(x) for x in archs)}", "-DQ4LITE_VENDORED_ZSTD=ON"]
+    # engine/src/q4lite/CMakeLists.txt: every floor setup computes below AVX2 ("avx" or "none") wants the plain-C++
+    # S_K tier, which is what the project's "avx" floor compiles (it adds no -m flags, so an SSE4.2 CPU is covered too).
+    if floor:
+        q4_defs.append("-DQ4LITE_ISA_FLOOR=avx")
     cmake_build(src / "src" / "q4lite", src / f"build-{qwen4_family.STRATA_PROGRAM}", qwen4_family.STRATA_PROGRAM,
-                [f"-DQ4LITE_CUDA_ARCH={';'.join(str(x) for x in archs)}", "-DQ4LITE_VENDORED_ZSTD=ON", *cuda_defs, *msvc_fix],
+                [*q4_defs, *cuda_defs, *host_defs, *msvc_fix],
                 vcvars, "build-q4-lite-host.bat")
     staged = []
     for bdir, program in ((src / f"build-{qwen4_family.SHAPE}", qwen4_family.GGUF_PROGRAM), (src / f"build-{qwen4_family.STRATA_PROGRAM}", qwen4_family.STRATA_PROGRAM)):

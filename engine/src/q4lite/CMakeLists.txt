@@ -78,8 +78,20 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/spec/suffix_drafter.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
+# Q4LITE_ISA_FLOOR: the widest x86 instruction set the S_K CPU codecs may use.  "avx2" is what this file has always
+# asked for.  "avx" compiles the plain-C++ tier of sk_codecs.cpp (STRATA_SK_TIER_BASE) instead, for a CPU with no
+# AVX2 (Sandy / Ivy Bridge, AMD Bulldozer) - the same build the engine's own STRATA_ISA_FLOOR=avx makes.  The file's
+# comment is the reason this is safe: the S_K dot products are bit-identical across the tiers, so the floor costs
+# speed and nothing else.
+set(Q4LITE_ISA_FLOOR "avx2" CACHE STRING "x86 instruction floor for the S_K CPU codecs: avx2 or avx")
+set_property(CACHE Q4LITE_ISA_FLOOR PROPERTY STRINGS avx2 avx)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
-  set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(Q4LITE_ISA_FLOOR STREQUAL "avx")
+    set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_SK_TIER_BASE=1)
+    message(STATUS "strata-q4-lite: the S_K CPU codecs on the plain-C++ tier (Q4LITE_ISA_FLOOR=avx)")
+  else()
+    set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  endif()
   if(Q4LITE_RDNA23_AVX512)
     # #795: only the kernel file gets the AVX-512 flags (no STL, no shared inline code in it); the pool, the CPU check and the self-test
     # (q4_moe_cpu_rdna23.cpp) stay on the baseline ISA, because every q4lite build reaches them, CUDA included.
